@@ -490,6 +490,7 @@ static int g_session_count[MAX_CHANNELS];
 static HWND g_uptime_view_hwnd;
 static void record_session(int idx, ULONGLONG seconds); /* defined after get_ini_path() */
 static void format_uptime(char *out, ULONGLONG total_seconds);
+static ULONGLONG channel_uptime_seconds(int idx);
 static int g_uptime_tick_counter;
 
 static WNDPROC g_panel_orig_proc;
@@ -4042,10 +4043,10 @@ static void on_reset_to_default_clicked(void) {
          * time instead of finding out the hard way (see Global
          * Activate's own comment on the same class of bug). */
         char msg[128];
-        wsprintfA(msg, "Reset to Default: every channel set to Pseudo Random Noise, ON (%d skipped - kill switch tripped)", skipped);
+        wsprintfA(msg, "Reset to Default: every channel set to PRN Mode 1, Full band, ON (%d skipped - kill switch tripped)", skipped);
         log_add_status_change(msg);
     } else {
-        log_add_status_change("Reset to Default: every channel set to Pseudo Random Noise, ON");
+        log_add_status_change("Reset to Default: every channel set to PRN Mode 1, Full band, ON");
     }
 }
 
@@ -5356,6 +5357,177 @@ static void on_uptime_history_clicked(void) {
     ShowWindow(g_uptime_view_hwnd, SW_SHOW);
 }
 
+/* ---- ECM's system report (CSV) ---- */
+
+/* The company name heading the report (ECM: MILITRONIX by default,
+ * editable - this app's own wordmark, HELIX DEFENSE, here). Stored in the
+ * .ini as [Branding] CompanyName. */
+static void get_company_name(char *out, int size) {
+    char path[MAX_PATH + 8];
+    get_ini_path(path);
+    GetPrivateProfileStringA("Branding", "CompanyName", "", out, (DWORD)size, path);
+    if (out[0] == '\0') {
+        lstrcpynA(out, "HELIX DEFENSE", size);
+    }
+}
+
+/* One CSV field: quoted, with any " doubled (log lines can contain commas). */
+static void csv_field(HANDLE f, const char *text, bool last) {
+    DWORD written;
+    char quote = '"';
+    WriteFile(f, &quote, 1, &written, NULL);
+    for (; *text; text++) {
+        if (*text == '"') {
+            WriteFile(f, &quote, 1, &written, NULL);
+        }
+        WriteFile(f, text, 1, &written, NULL);
+    }
+    WriteFile(f, &quote, 1, &written, NULL);
+    WriteFile(f, last ? "\r\n" : ",", last ? 2 : 1, &written, NULL);
+}
+
+static void csv_row(HANDLE f, const char *const *fields, int count) {
+    int i;
+    for (i = 0; i < count; i++) {
+        csv_field(f, fields[i], i == count - 1);
+    }
+}
+
+/* ECM's "Save Tactical System Report": company + timestamp, average
+ * temperature and kill switch, one row per unit (what it's set to, its
+ * uptime and last session), then every Activity Log line. Everything is
+ * this app's own commanded state - there's no readback from the rack. */
+static void on_save_report_clicked(HWND hwnd) {
+    char path[MAX_PATH];
+    OPENFILENAMEA ofn;
+    HANDLE f;
+    DWORD written;
+    char company[64], line[160], buf[64];
+    SYSTEMTIME st;
+    float avg_c;
+    int i, tripped = 0;
+    HWND list = GetDlgItem(g_hwnd, IDC_LOG_LISTBOX);
+    int count = (int)SendMessageA(list, LB_GETCOUNT, 0, 0);
+    static const char *const columns[] = {
+        "Channel", "Output", "Mode", "Band", "Frequency", "Level", "Kill switch",
+        "Total uptime", "Last session", "Last session ended"
+    };
+
+    lstrcpyA(path, "system_report.csv");
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = "CSV Files (*.csv)\0*.csv\0All Files\0*.*\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = sizeof(path);
+    ofn.lpstrDefExt = "csv";
+    ofn.lpstrTitle = "Save System Report";
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameA(&ofn)) {
+        return; /* cancelled */
+    }
+
+    f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        ui_show_warning_with_last_error("Save Report: could not write the file");
+        return;
+    }
+    WriteFile(f, "\xEF\xBB\xBF", 3, &written, NULL); /* UTF-8 BOM - Excel opens it cleanly */
+
+    get_company_name(company, sizeof(company));
+    wsprintfA(line, "%s - System Report", company);
+    {
+        const char *row[1];
+        row[0] = line;
+        csv_row(f, row, 1);
+    }
+    GetLocalTime(&st);
+    wsprintfA(buf, "%04u-%02u-%02u %02u:%02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    {
+        const char *row[2];
+        row[0] = "Generated";
+        row[1] = buf;
+        csv_row(f, row, 2);
+    }
+    if (sensor_average_temperature(&g_sensor, &avg_c)) {
+        wsprintfA(buf, "%d.%d C", (int)avg_c, (int)(avg_c * 10) % 10);
+    } else {
+        lstrcpyA(buf, "no reading");
+    }
+    {
+        const char *row[2];
+        row[0] = "Average amplifier temperature";
+        row[1] = buf;
+        csv_row(f, row, 2);
+    }
+    line[0] = '\0';
+    for (i = 0; i < MAX_CHANNELS; i++) {
+        if (g_kill_switch_tripped[i]) {
+            wsprintfA(line + lstrlenA(line), "%sCH%02d", tripped ? ", " : "", i + 1);
+            tripped++;
+        }
+    }
+    if (tripped) {
+        lstrcatA(line, " tripped");
+    } else {
+        lstrcpyA(line, "clear");
+    }
+    {
+        const char *row[2];
+        row[0] = "Kill switch";
+        row[1] = line;
+        csv_row(f, row, 2);
+    }
+    WriteFile(f, "\r\n", 2, &written, NULL);
+    csv_row(f, columns, 10);
+
+    for (i = 0; i < MAX_CHANNELS; i++) {
+        const ChannelState *ch = channels_get(i);
+        char unit[8], mode[48], range[24], uptime[24], last[24], last_date[12];
+        const char *row[10];
+        int band = ch->band;
+        int freq = channel_band_freq_mhz(i, band);
+        int half_bw = channel_band_bandwidth_mhz(i, band) / 2;
+        wsprintfA(unit, "CH %02d", i + 1);
+        wsprintfA(mode, "%s (%s)", proto_mode_label(ch->mode), proto_mode_name(ch->mode));
+        wsprintfA(range, "%d-%d MHz", freq - half_bw, freq + half_bw);
+        format_uptime(uptime, channel_uptime_seconds(i));
+        if (g_session_count[i] > 0) {
+            format_uptime(last, g_session_history[i][0].seconds);
+            lstrcpynA(last_date, g_session_history[i][0].date, (int)sizeof(last_date));
+        } else {
+            last[0] = '\0';
+            last_date[0] = '\0';
+        }
+        row[0] = unit;
+        row[1] = ch->output_on ? "ON" : "OFF";
+        row[2] = mode;
+        row[3] = channel_band_long_name(i, band);
+        row[4] = range;
+        row[5] = ch->output_on ? LEVEL_LABELS[ch->level] : "Off";
+        row[6] = g_kill_switch_tripped[i] ? "TRIPPED" : "ok";
+        row[7] = uptime;
+        row[8] = last;
+        row[9] = last_date;
+        csv_row(f, row, 10);
+    }
+
+    WriteFile(f, "\r\n", 2, &written, NULL);
+    {
+        const char *row[1];
+        row[0] = "Log";
+        csv_row(f, row, 1);
+        for (i = 0; i < count; i++) {
+            char entry[160];
+            SendMessageA(list, LB_GETTEXT, (WPARAM)i, (LPARAM)entry);
+            row[0] = entry;
+            csv_row(f, row, 1);
+        }
+    }
+    CloseHandle(f);
+    log_add_status_change("Save Report: system report written");
+}
+
 /* Writes whatever's currently in the Sensor Port combo - called right
  * after a successful sensor_connect() (manual click or startup auto-
  * connect), not on close, so it's remembered even if the app never
@@ -6226,8 +6398,13 @@ static void build_controls(HWND hwnd) {
              GRID_LEFT + 12, SUMMARY_PANEL_Y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_ROW3_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, IDC_LOAD_CONFIG_BTN);
     add_ctrl(hwnd, "BUTTON", "Save Config", BS_OWNERDRAW | WS_TABSTOP,
              GRID_LEFT + SUMMARY_CMD_COL2_X, SUMMARY_PANEL_Y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_ROW3_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, IDC_SAVE_CONFIG_BTN);
+    /* Reset to Default gave up the right half of its row to Save Report
+     * (ECM's system report) - same row, same height, the grid's two
+     * columns like every row above it. */
     add_ctrl(hwnd, "BUTTON", "Reset to Default", BS_OWNERDRAW | WS_TABSTOP,
-             GRID_LEFT + 12, SUMMARY_PANEL_Y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_RESET_Y, COMMANDS_COL_W, SUMMARY_CMD_ROW_H, IDC_RESET_TO_DEFAULT_BTN);
+             GRID_LEFT + 12, SUMMARY_PANEL_Y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_RESET_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, IDC_RESET_TO_DEFAULT_BTN);
+    add_ctrl(hwnd, "BUTTON", "Save Report", BS_OWNERDRAW | WS_TABSTOP,
+             GRID_LEFT + SUMMARY_CMD_COL2_X, SUMMARY_PANEL_Y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_RESET_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, IDC_SAVE_REPORT_BTN);
     /* AVG TEMP/Mode/Highest Temp Today's shared content row - Commands
      * (above) is now this same row's leftmost column, so AVG TEMP
      * starts after it instead of at GRID_LEFT + 12 directly. Same
@@ -6527,7 +6704,8 @@ static void relayout_for_size(HWND hwnd, int client_w, int client_h) {
         MoveWindow(GetDlgItem(hwnd, IDC_CMD_CHANGE_ICON_BTN), grid_left + SUMMARY_CMD_COL2_X, summary_y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_ROW2_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, FALSE);
         MoveWindow(GetDlgItem(hwnd, IDC_LOAD_CONFIG_BTN), grid_left + 12, summary_y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_ROW3_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, FALSE);
         MoveWindow(GetDlgItem(hwnd, IDC_SAVE_CONFIG_BTN), grid_left + SUMMARY_CMD_COL2_X, summary_y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_ROW3_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, FALSE);
-        MoveWindow(GetDlgItem(hwnd, IDC_RESET_TO_DEFAULT_BTN), grid_left + 12, summary_y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_RESET_Y, COMMANDS_COL_W, SUMMARY_CMD_ROW_H, FALSE);
+        MoveWindow(GetDlgItem(hwnd, IDC_RESET_TO_DEFAULT_BTN), grid_left + 12, summary_y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_RESET_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, FALSE);
+        MoveWindow(GetDlgItem(hwnd, IDC_SAVE_REPORT_BTN), grid_left + SUMMARY_CMD_COL2_X, summary_y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_RESET_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, FALSE);
         MoveWindow(g_avg_temp_caption_lbl, avg_x, summary_y + SUMMARY_CONTENT_Y, AVG_TEMP_BLOCK_W, 16, FALSE);
         MoveWindow(g_avg_temp_block, avg_x, summary_y + SUMMARY_CONTENT_BLOCK_Y, AVG_TEMP_BLOCK_W, MODE_ICON_SIZE, FALSE);
         MoveWindow(g_highest_temp_caption_lbl, highest_x, summary_y + SUMMARY_CONTENT_Y, HIGHEST_TEMP_BLOCK_W, 16, FALSE);
@@ -7045,6 +7223,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, btn_rc.left, btn_rc.bottom, 0, hwnd, NULL);
                 PostMessageA(hwnd, WM_NULL, 0, 0); /* MSDN-recommended after TrackPopupMenu */
                 DestroyMenu(menu);
+                return 0;
+            }
+            if (id == IDC_SAVE_REPORT_BTN && code == BN_CLICKED) {
+                on_save_report_clicked(hwnd);
                 return 0;
             }
             if (id == IDC_RESET_TO_DEFAULT_BTN && code == BN_CLICKED) {
@@ -7639,7 +7821,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     DeleteObject(white_pen);
                     rc.left += 22;
                 }
-                if (dis->CtlID == IDC_OPEN_LOG_BTN) {
+                if (dis->CtlID == IDC_OPEN_LOG_BTN || dis->CtlID == IDC_SAVE_REPORT_BTN) {
                     int icx = rc.left + 13;
                     int icy = (rc.top + rc.bottom) / 2;
                     HPEN white_pen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));

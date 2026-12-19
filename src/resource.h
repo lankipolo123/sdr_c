@@ -128,6 +128,11 @@
 #define IDC_UPTIME_VIEW_EDIT        1089
 #define IDC_UPTIME_VIEW_CLOSE_BTN   1090
 
+/* ECM's "Save Tactical System Report" - a CSV of every unit's state plus
+ * the Activity Log. Commands panel, beside Reset to Default. See
+ * on_save_report_clicked() in main.c. */
+#define IDC_SAVE_REPORT_BTN         1091
+
 #define IDC_LOG_LISTBOX      1020
 #define IDC_LOG_CLEAR_BTN    1021
 /* Opens a bigger, dedicated popup window showing the whole log as one
