@@ -208,7 +208,7 @@
  * status line, and a vertical level trackbar with High/Medium/Low/Off
  * tick labels. */
 #define IDC_CH_BASE               2000
-#define IDC_CH_STRIDE             13
+#define IDC_CH_STRIDE             16 /* was 13 - +3 for the band buttons */
 /* Each card's mode dropdown (ECM's PRN Mode 1/2/3 + CW) and its Set
  * button - see add_channel_card()/on_channel_set_mode_clicked(). */
 #define IDC_CH_MODE_OFFSET        0
@@ -248,3 +248,9 @@
  * gauge. Direct request, added alongside the spectrum plot's real
  * frequency axis labels. */
 #define IDC_CH_FREQ_OFFSET        12
+/* ECM's FL/UL/DL band buttons (FL/T1/T2 on Unit 7) - only created on
+ * Units 1, 2, 3, 5, 6 and 7. FL/UL/DL = +0/+1/+2 (BAND_* in channels.h).
+ * See ui_refresh_band_controls() in main.c. */
+#define IDC_CH_BAND_FL_OFFSET     13
+#define IDC_CH_BAND_UL_OFFSET     14
+#define IDC_CH_BAND_DL_OFFSET     15

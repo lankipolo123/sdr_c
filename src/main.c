@@ -3339,12 +3339,81 @@ static int channel_lbl_low_id(int idx)    { return IDC_CH_BASE + idx * IDC_CH_ST
 static int channel_lbl_off_id(int idx)    { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_LBL_OFF_OFFSET; }
 static int channel_uptime_id(int idx)     { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_UPTIME_OFFSET; }
 static int channel_freq_lbl_id(int idx)   { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_FREQ_OFFSET; }
+static int channel_band_id(int idx, int band) { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_BAND_FL_OFFSET + band; }
 
 /* Points a card's mode dropdown back at what the channel is (or is about
  * to be) running - after Reset to Default/Load Config change it, or when
  * a Set is cancelled/refused and the uncommitted pick has to be undone. */
 static void ui_sync_mode_combo(int idx) {
     SendDlgItemMessageA(g_hwnd, channel_mode_id(idx), CB_SETCURSEL, (WPARAM)channel_effective_mode(idx), 0);
+}
+
+/* ---- ECM band buttons ----
+ * Keeps one card's FL/UL/DL buttons, frequency text and level gauge in
+ * step with its effective band: the buttons work only while the link is
+ * up, the unit isn't tripped, it's ON and runs a PRN mode (ECM's rule -
+ * never CW); the selected one is drawn filled. On UL/DL the gauge is
+ * locked (ECM fixes those at High). The frequency text shows the band's
+ * own range. Called every poll tick, so it only touches a control when
+ * something it shows actually changed. */
+static int g_band_ui_shown[MAX_CHANNELS]; /* band last drawn, +1 (0 = never) */
+
+static void ui_set_freq_label(int idx, int band) {
+    char text[24];
+    int freq = channel_band_freq_mhz(idx, band);
+    int half_bw = channel_band_bandwidth_mhz(idx, band) / 2;
+    wsprintfA(text, "%d-%d MHz", freq - half_bw, freq + half_bw);
+    SetDlgItemTextA(g_hwnd, channel_freq_lbl_id(idx), text);
+    InvalidateRect(GetDlgItem(g_hwnd, channel_freq_lbl_id(idx)), NULL, TRUE);
+}
+
+static void ui_refresh_band_controls(int idx) {
+    bool connected = conn_is_connected(&g_conn);
+    uint8_t band = channel_effective_band(idx);
+    HWND gauge = GetDlgItem(g_hwnd, channel_track_id(idx));
+    bool gauge_on = connected && band == BAND_FULL;
+    bool redraw = g_band_ui_shown[idx] != band + 1;
+
+    if (gauge != NULL && (IsWindowEnabled(gauge) != 0) != gauge_on) {
+        EnableWindow(gauge, gauge_on);
+        InvalidateRect(gauge, NULL, FALSE);
+    }
+    if (!channel_has_split_bands(idx)) {
+        return;
+    }
+    if (redraw) {
+        g_band_ui_shown[idx] = band + 1;
+        ui_set_freq_label(idx, band);
+    }
+    {
+        bool usable = connected && !g_kill_switch_tripped[idx] && channel_effective_output_on(idx) &&
+                      channel_effective_mode(idx) != PROTO_MODE_SINGLE;
+        int b;
+        for (b = BAND_FULL; b <= BAND_DL; b++) {
+            HWND btn = GetDlgItem(g_hwnd, channel_band_id(idx, b));
+            if (btn == NULL) {
+                continue;
+            }
+            if ((IsWindowEnabled(btn) != 0) != usable) {
+                EnableWindow(btn, usable);
+                InvalidateRect(btn, NULL, FALSE);
+            } else if (redraw) {
+                InvalidateRect(btn, NULL, FALSE);
+            }
+        }
+    }
+}
+
+/* A band button click (the button is only clickable when the switch is
+ * allowed - see ui_refresh_band_controls()). The applied result is
+ * logged when the send settles ("Band -> Uplink (725 MHz)"). */
+static void on_band_clicked(int idx, int band) {
+    if (g_kill_switch_tripped[idx]) {
+        return;
+    }
+    if (channel_set_band(idx, (uint8_t)band)) {
+        ui_refresh_band_controls(idx);
+    }
 }
 
 /* ---- ECM's mode password (PRN Mode 2/3 and CW) ----
@@ -3497,6 +3566,12 @@ static void ui_invalidate_card(int index) {
             }
         }
         InvalidateRect(GetDlgItem(g_hwnd, channel_set_id(index)), NULL, FALSE);
+        if (channel_has_split_bands(index)) {
+            int b;
+            for (b = BAND_FULL; b <= BAND_DL; b++) {
+                InvalidateRect(GetDlgItem(g_hwnd, channel_band_id(index, b)), NULL, FALSE);
+            }
+        }
     }
     InvalidateRect(GetDlgItem(g_hwnd, channel_on_id(index)), NULL, FALSE);
     InvalidateRect(GetDlgItem(g_hwnd, channel_off_id(index)), NULL, FALSE);
@@ -3507,6 +3582,9 @@ static void ui_invalidate_card(int index) {
     InvalidateRect(GetDlgItem(g_hwnd, channel_lbl_low_id(index)), NULL, FALSE);
     InvalidateRect(GetDlgItem(g_hwnd, channel_lbl_off_id(index)), NULL, FALSE);
     InvalidateRect(GetDlgItem(g_hwnd, channel_uptime_id(index)), NULL, FALSE);
+    /* Was missing from this list, so selecting a card (Card Click/Select
+     * All) repainted the panel over the frequency range and left it blank. */
+    InvalidateRect(GetDlgItem(g_hwnd, channel_freq_lbl_id(index)), NULL, FALSE);
 }
 
 /* Every control that can actually command a channel (ON, OFF, the level
@@ -3813,6 +3891,7 @@ static void on_reset_to_default_clicked(void) {
     int i;
     int skipped = 0;
     for (i = 0; i < MAX_CHANNELS; i++) {
+        channel_set_band(i, BAND_FULL); /* no-op (nothing sent) if already FL */
         channel_set_mode(i, PROTO_MODE_WHITE_NOISE);
         ui_sync_mode_combo(i);
         if (!g_kill_switch_tripped[i]) {
@@ -3865,6 +3944,20 @@ static void on_close_keep_running(void) {
     log_add_status_change("App closing: last state saved, channels left running");
 }
 
+/* Band as Save/Load Config and the last-state record store it - the same
+ * three words for every unit, whatever its buttons say (Unit 7: T1/T2). */
+static const char *const BAND_STORE_NAMES[3] = { "FL", "UL", "DL" };
+
+static int band_from_store_name(const char *name) {
+    int b;
+    for (b = BAND_FULL; b <= BAND_DL; b++) {
+        if (lstrcmpiA(name, BAND_STORE_NAMES[b]) == 0) {
+            return b;
+        }
+    }
+    return -1;
+}
+
 /* Command Panel's Save Config - writes every channel's Output/Level/Mode
  * (Mode = the ECM mode index, 0-3, the one the channel is on or about
  * to be on) to a user-chosen .ini file via the same GetSaveFileNameA/
@@ -3904,6 +3997,7 @@ static void on_save_config_clicked(HWND hwnd) {
         WritePrivateProfileStringA(section, "Level", buf, path);
         wsprintfA(buf, "%d", channel_effective_mode(i));
         WritePrivateProfileStringA(section, "Mode", buf, path);
+        WritePrivateProfileStringA(section, "Band", BAND_STORE_NAMES[channel_effective_band(i)], path);
     }
     log_add_status_change("Save Config: current channel state written to file");
 }
@@ -4006,6 +4100,23 @@ static void on_load_config_clicked(HWND hwnd) {
             channel_turn_output_off(i);
         }
     }
+
+    /* Bands last: UL/DL need the unit ON and on a PRN mode, which the
+     * two passes above have just queued. A file with no Band keys (saved
+     * before bands existed) leaves every unit's band alone. */
+    for (i = 0; i < MAX_CHANNELS; i++) {
+        char section[16];
+        char name[8];
+        int band;
+        wsprintfA(section, "Unit%d", i + 1);
+        GetPrivateProfileStringA(section, "Band", "", name, sizeof(name), path);
+        band = band_from_store_name(name);
+        if (band >= 0 && !g_kill_switch_tripped[i] && channel_has_split_bands(i)) {
+            channel_set_band(i, (uint8_t)band); /* refused (nothing sent) if the unit is OFF or on CW */
+        }
+        ui_refresh_band_controls(i);
+    }
+
     if (skipped > 0) {
         /* 128, not a guess - see Reset to Default's own comment on this
          * exact class of bug (wsprintfA doesn't bounds-check). */
@@ -4059,15 +4170,24 @@ static void bulk_apply_mode(HWND hwnd, uint8_t mode) {
 
 static void bulk_apply_level(int level) {
     int i;
+    int band_locked = 0;
     for (i = 0; i < MAX_CHANNELS; i++) {
         if (!g_channel_selected[i]) continue;
         if (level == LEVEL_OFF) {
             channel_turn_output_off(i);
+        } else if (channel_effective_band(i) != BAND_FULL) {
+            band_locked++; /* UL/DL stay at High (ECM locks their level) */
         } else if (channels_get(i)->output_on && !g_kill_switch_tripped[i]) {
             channel_set_level(i, level);
         }
     }
+    if (band_locked > 0) {
+        char msg[96];
+        wsprintfA(msg, "Bulk level: %d unit%s on UL/DL left at High", band_locked, band_locked == 1 ? "" : "s");
+        log_add_status_change(msg);
+    }
 }
+
 
 /* Maps a control ID back to its channel index, for any control that
  * belongs to a channel card. Returns false for IDs outside that range. */
@@ -4417,6 +4537,17 @@ static void add_channel_card(HWND hwnd, int index) {
      * mostly empty next to the gauge. Labels shifted right to follow. */
     add_channel_gauge(hwnd, x + 148, y + 24, 40, 72, channel_track_id(index));
 
+    /* ECM's band buttons, stacked down the card's right edge under the
+     * selection checkbox (free space beside the tick labels) - only on
+     * the six units ECM has UL/DL for. */
+    if (channel_has_split_bands(index)) {
+        int b;
+        for (b = BAND_FULL; b <= BAND_DL; b++) {
+            add_ctrl(hwnd, "BUTTON", channel_band_label(index, b), BS_OWNERDRAW | WS_TABSTOP,
+                     x + 242, y + 28 + b * 22, 24, 18, channel_band_id(index, b));
+        }
+    }
+
     add_ctrl(hwnd, "STATIC", "High",   SS_LEFT | SS_NOPREFIX, x + 194, y + 24, 44, 14, channel_lbl_high_id(index));
     add_ctrl(hwnd, "STATIC", "Mid",    SS_LEFT | SS_NOPREFIX, x + 194, y + 42, 44, 14, channel_lbl_medium_id(index));
     add_ctrl(hwnd, "STATIC", "Low",    SS_LEFT | SS_NOPREFIX, x + 194, y + 60, 44, 14, channel_lbl_low_id(index));
@@ -4524,6 +4655,7 @@ static void ui_refresh_channel(int index) {
 static void ui_refresh_all_channels(void) {
     int i;
     for (i = 0; i < MAX_CHANNELS; i++) {
+        ui_refresh_band_controls(i);
         ui_refresh_channel(i);
     }
 }
@@ -4739,8 +4871,9 @@ static void spectrum_draw_grid(HDC hdc, RECT rc) {
  * single selected channel; the all-16 grid has no single axis to
  * label (each of the 16 cells is its own unrelated band). */
 static void draw_spectrum_freq_axis(HDC hdc, RECT axis_rc, RECT grid_rc, int channel_index) {
-    int freq = channel_freq_mhz(channel_index);
-    int half_bw = channel_bandwidth_mhz(channel_index) / 2;
+    int band = channels_get(channel_index)->band;
+    int freq = channel_band_freq_mhz(channel_index, band);
+    int half_bw = channel_band_bandwidth_mhz(channel_index, band) / 2;
     char lo_label[16], hi_label[16];
     HFONT old_font;
 
@@ -4810,7 +4943,10 @@ static LRESULT CALLBACK spectrum_plot_subclass_proc(HWND hwnd, UINT msg, WPARAM 
             char caption[64];
             RECT axis_rc = rc;
             axis_rc.top = grid_rc.bottom;
-            if (ch->output_on) {
+            if (ch->band != BAND_FULL) {
+                wsprintfA(caption, ch->output_on ? "%s - %s" : "%s - %s - STANDBY",
+                          proto_mode_name(ch->mode), channel_band_long_name(g_spectrum_unit, ch->band));
+            } else if (ch->output_on) {
                 wsprintfA(caption, "%s", proto_mode_name(ch->mode));
             } else {
                 wsprintfA(caption, "%s - STANDBY", proto_mode_name(ch->mode));
@@ -4880,6 +5016,7 @@ static void save_last_state_to_ini(void) {
         WritePrivateProfileStringA(section, "Level", buf, path);
         wsprintfA(buf, "%d", channel_effective_mode(i));
         WritePrivateProfileStringA(section, "Mode", buf, path);
+        WritePrivateProfileStringA(section, "Band", BAND_STORE_NAMES[channel_effective_band(i)], path);
     }
 }
 
@@ -5870,6 +6007,12 @@ static void position_channel_card(HWND hwnd, int index, int x, int y, int card_w
     PLACE(GetDlgItem(hwnd, channel_lbl_medium_id(index)), x + SX(194), y + SY(42), SX(44), SY(14));
     PLACE(GetDlgItem(hwnd, channel_lbl_low_id(index)), x + SX(194), y + SY(60), SX(44), SY(14));
     PLACE(GetDlgItem(hwnd, channel_lbl_off_id(index)), x + SX(194), y + SY(78), SX(44), SY(14));
+    if (channel_has_split_bands(index)) {
+        int b;
+        for (b = BAND_FULL; b <= BAND_DL; b++) {
+            PLACE(GetDlgItem(hwnd, channel_band_id(index, b)), x + SX(242), y + SY(28 + b * 22), SX(24), SY(18));
+        }
+    }
 
 #undef SX
 #undef SY
@@ -6655,6 +6798,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                      * that's the whole point of "manual reset only". */
                     if (offset == IDC_CH_SET_OFFSET && code == BN_CLICKED) {
                         on_channel_set_mode_clicked(hwnd, idx);
+                    } else if (offset >= IDC_CH_BAND_FL_OFFSET && offset <= IDC_CH_BAND_DL_OFFSET && code == BN_CLICKED) {
+                        on_band_clicked(idx, offset - IDC_CH_BAND_FL_OFFSET);
                     } else if (offset == IDC_CH_ON_OFFSET && code == BN_CLICKED) {
                         if (!g_kill_switch_tripped[idx]) {
                             channel_turn_output_on(idx);
@@ -6969,6 +7114,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                  * in - reported directly). OFF-active now gets a muted
                  * gray fill instead: still visibly "the current state",
                  * just not shouting about it. */
+                if (offset >= IDC_CH_BAND_FL_OFFSET && offset <= IDC_CH_BAND_DL_OFFSET) {
+                    bool selected = channel_effective_band(idx) == (uint8_t)(offset - IDC_CH_BAND_FL_OFFSET);
+                    HBRUSH fill = !selected ? g_brush_panel : disabled ? g_brush_level_off : g_brush_accent;
+                    HPEN pen = CreatePen(PS_SOLID, 1, COLOR_APP_PANEL_BORDER);
+                    HPEN old_pen = (HPEN)SelectObject(dis->hDC, pen);
+                    HBRUSH old_brush = (HBRUSH)SelectObject(dis->hDC, fill);
+                    HFONT old_font = (HFONT)SelectObject(dis->hDC, g_small_font);
+
+                    RoundRect(dis->hDC, rc.left, rc.top, rc.right, rc.bottom, BTN_CORNER_DIAMETER, BTN_CORNER_DIAMETER);
+                    SelectObject(dis->hDC, old_brush);
+                    SelectObject(dis->hDC, old_pen);
+                    DeleteObject(pen);
+                    /* The selected band stays readable while the buttons
+                     * are disabled (unit OFF / on CW) - white on the gray
+                     * fill, so you can still see which band it's on. */
+                    SetTextColor(dis->hDC, selected ? RGB(255, 255, 255) : COLOR_APP_MUTED);
+                    SetBkMode(dis->hDC, TRANSPARENT);
+                    GetWindowTextA(dis->hwndItem, text, sizeof(text));
+                    DrawTextA(dis->hDC, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    SelectObject(dis->hDC, old_font);
+                    return TRUE;
+                }
+
                 if (offset == IDC_CH_ON_OFFSET || offset == IDC_CH_OFF_OFFSET) {
                     const ChannelState *ch = channels_get(idx);
                     bool active = (offset == IDC_CH_ON_OFFSET) ? ch->output_on : !ch->output_on;
