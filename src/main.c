@@ -3381,7 +3381,12 @@ static INT_PTR CALLBACK mode_password_dlg_proc(HWND dlg, UINT msg, WPARAM wParam
                       proto_mode_label(g_mode_pw_req.mode), g_mode_pw_req.target);
             SetDlgItemTextA(dlg, IDC_MODE_PW_PROMPT, prompt);
             SendDlgItemMessageA(dlg, IDC_MODE_PW_EDIT, EM_LIMITTEXT, 63, 0);
-            return TRUE; /* focus the first tab stop - the password box */
+            /* Bring the prompt forward with the caret in the password box
+             * explicitly - when it opens right after a file picker closes
+             * (Load Config), nothing else is guaranteed to have focus. */
+            SetForegroundWindow(dlg);
+            SetFocus(GetDlgItem(dlg, IDC_MODE_PW_EDIT));
+            return FALSE; /* focus set above */
         }
         case WM_CTLCOLORSTATIC:
             if ((HWND)lParam == GetDlgItem(dlg, IDC_MODE_PW_ERROR)) {
@@ -3536,7 +3541,7 @@ static const int BULK_ALWAYS_BTN_IDS[] = {
  * EnableWindow+ODS_DISABLED dimming every other button in this app
  * already gets while disconnected, just gated on selection too. */
 static const int BULK_TARGET_BTN_IDS[] = {
-    IDC_BULK_ON_BTN, IDC_BULK_OFF_BTN,
+    IDC_BULK_SET_BTN, IDC_BULK_ON_BTN, IDC_BULK_OFF_BTN,
     IDC_BULK_HIGH_BTN, IDC_BULK_MEDIUM_BTN, IDC_BULK_LOW_BTN, IDC_BULK_LEVEL_OFF_BTN
 };
 #define BULK_TARGET_BTN_COUNT (sizeof(BULK_TARGET_BTN_IDS) / sizeof(BULK_TARGET_BTN_IDS[0]))
@@ -3860,9 +3865,9 @@ static void on_close_keep_running(void) {
     log_add_status_change("App closing: last state saved, channels left running");
 }
 
-/* Command Panel's Save Config - writes every channel's Output/Level (not
- * Mode - every channel is Pseudo Random Noise only, nothing to save
- * there) to a user-chosen .ini file via the same GetSaveFileNameA/
+/* Command Panel's Save Config - writes every channel's Output/Level/Mode
+ * (Mode = the ECM mode index, 0-3, the one the channel is on or about
+ * to be on) to a user-chosen .ini file via the same GetSaveFileNameA/
  * commdlg.h pattern browse_and_set_logo() already uses for its own file
  * picker. Saves last_level (the resume level, never LEVEL_OFF - see
  * ChannelState's own comment), not the possibly-OFF ch->level, so a
@@ -3897,6 +3902,8 @@ static void on_save_config_clicked(HWND hwnd) {
         WritePrivateProfileStringA(section, "Output", buf, path);
         wsprintfA(buf, "%d", ch->last_level);
         WritePrivateProfileStringA(section, "Level", buf, path);
+        wsprintfA(buf, "%d", channel_effective_mode(i));
+        WritePrivateProfileStringA(section, "Mode", buf, path);
     }
     log_add_status_change("Save Config: current channel state written to file");
 }
@@ -3908,9 +3915,9 @@ static void on_save_config_clicked(HWND hwnd) {
  * channels.c) for a channel that was saved on, channel_turn_output_off()
  * for one saved off. Same kill-switch-skip convention every other rack-
  * wide action in this app uses - OFF always applies even tripped, ON
- * skips a tripped channel. Mode is never touched - it's fixed to
- * Pseudo Random Noise for every channel regardless of what a file (even
- * an old one saved before that became true) says. */
+ * skips a tripped channel. Saved modes are applied too (one password
+ * prompt for any PRN Mode 2/3/CW in the file); a file with no Mode keys
+ * (saved before modes came back) leaves every unit's mode alone. */
 static void on_load_config_clicked(HWND hwnd) {
     char path[MAX_PATH];
     OPENFILENAMEA ofn;
@@ -3929,6 +3936,52 @@ static void on_load_config_clicked(HWND hwnd) {
 
     if (!GetOpenFileNameA(&ofn)) {
         return; /* cancelled */
+    }
+
+    /* Saved modes first (files from before modes were saved have no
+     * Mode key - those units keep whatever they run now). One password
+     * prompt covers every protected mode in the file, like Bulk Set;
+     * without it those units keep their current mode and the rest of
+     * the file still applies. */
+    {
+        int wanted[MAX_CHANNELS];
+        int protected_count = 0;
+        bool authorized = true;
+        for (i = 0; i < MAX_CHANNELS; i++) {
+            char section[16];
+            wsprintfA(section, "Unit%d", i + 1);
+            wanted[i] = GetPrivateProfileIntA(section, "Mode", -1, path);
+            if (wanted[i] < 0 || wanted[i] >= PROTO_MODE_COUNT || g_kill_switch_tripped[i] ||
+                (uint8_t)wanted[i] == channel_effective_mode(i)) {
+                wanted[i] = -1;
+            } else if (proto_mode_needs_password((uint8_t)wanted[i])) {
+                protected_count++;
+            }
+        }
+        if (protected_count > 0) {
+            char target[40];
+            uint8_t first_protected = PROTO_MODE_SINGLE;
+            for (i = 0; i < MAX_CHANNELS; i++) {
+                if (wanted[i] >= 0 && proto_mode_needs_password((uint8_t)wanted[i])) {
+                    first_protected = (uint8_t)wanted[i];
+                    break;
+                }
+            }
+            wsprintfA(target, "%d unit%s from the config", protected_count, protected_count == 1 ? "" : "s");
+            authorized = request_mode_password(hwnd, first_protected, target);
+        }
+        for (i = 0; i < MAX_CHANNELS; i++) {
+            if (wanted[i] >= 0 && (authorized || !proto_mode_needs_password((uint8_t)wanted[i]))) {
+                channel_set_mode(i, (uint8_t)wanted[i]);
+            }
+            ui_sync_mode_combo(i);
+        }
+        if (protected_count > 0 && !authorized) {
+            char msg[112];
+            wsprintfA(msg, "Load Config: %d unit%s kept their current mode (no authorization)",
+                      protected_count, protected_count == 1 ? "" : "s");
+            log_add_status_change(msg);
+        }
     }
 
     for (i = 0; i < MAX_CHANNELS; i++) {
@@ -3962,6 +4015,46 @@ static void on_load_config_clicked(HWND hwnd) {
     } else {
         log_add_status_change("Load Config: channel state applied from file");
     }
+}
+
+/* Bulk Actions' mode Set (ECM's batch modulation apply): every selected,
+ * untripped unit not already on `mode`. One password prompt for the
+ * whole batch for PRN Mode 2/3 and CW. */
+static void bulk_apply_mode(HWND hwnd, uint8_t mode) {
+    int i;
+    int count = 0;
+    int skipped = 0;
+    char line[112];
+    for (i = 0; i < MAX_CHANNELS; i++) {
+        if (!g_channel_selected[i]) continue;
+        if (g_kill_switch_tripped[i]) {
+            skipped++;
+        } else if (channel_effective_mode(i) != mode) {
+            count++;
+        }
+    }
+    if (count == 0) {
+        wsprintfA(line, "Bulk Set: selected units are already on %s", proto_mode_label(mode));
+        log_add_status_change(line);
+        return;
+    }
+    wsprintfA(line, "%d selected unit%s", count, count == 1 ? "" : "s");
+    if (proto_mode_needs_password(mode) && !request_mode_password(hwnd, mode, line)) {
+        return;
+    }
+    for (i = 0; i < MAX_CHANNELS; i++) {
+        if (g_channel_selected[i] && !g_kill_switch_tripped[i] && channel_effective_mode(i) != mode) {
+            channel_set_mode(i, mode);
+            ui_sync_mode_combo(i);
+        }
+    }
+    if (skipped > 0) {
+        wsprintfA(line, "Bulk Set: %s to %d unit%s (%d skipped - kill switch tripped)",
+                  proto_mode_label(mode), count, count == 1 ? "" : "s", skipped);
+    } else {
+        wsprintfA(line, "Bulk Set: %s to %d unit%s", proto_mode_label(mode), count, count == 1 ? "" : "s");
+    }
+    log_add_status_change(line);
 }
 
 static void bulk_apply_level(int level) {
@@ -4766,8 +4859,7 @@ static void get_ini_path(char *path /* at least MAX_PATH + 8 bytes */) {
  * on_app_close_shutdown()) - same [UnitN] Output/Level format Save
  * Config uses for a user-picked file (see on_save_config_clicked()),
  * just written automatically to the app's own .ini instead of a file
- * the user has to pick. Mode is never saved - every channel is Pseudo
- * Random Noise only now. Not read back automatically anywhere (direct
+ * the user has to pick (Mode included). Not read back automatically anywhere (direct
  * request was only to record it, not to auto-restore on next launch,
  * which still powers everything on fresh via on_reset_to_default_clicked())
  * - Load Config can be pointed at this same .ini by hand if it's ever
@@ -4786,6 +4878,8 @@ static void save_last_state_to_ini(void) {
         WritePrivateProfileStringA(section, "Output", buf, path);
         wsprintfA(buf, "%d", ch->last_level);
         WritePrivateProfileStringA(section, "Level", buf, path);
+        wsprintfA(buf, "%d", channel_effective_mode(i));
+        WritePrivateProfileStringA(section, "Mode", buf, path);
     }
 }
 
@@ -5439,10 +5533,7 @@ static void build_controls(HWND hwnd) {
      * kill-switch-tripped, ON/level skip a tripped channel. The action
      * controls are also disabled alongside every per-channel control
      * until RS422 connects - see set_channel_controls_enabled(). Row 2
-     * (the old mode combo + Set row) is deliberately left blank now -
-     * every channel is Pseudo Random Noise only, so there's nothing left
-     * to bulk-set a mode to (direct decision, removing the mode combo
-     * everywhere in the app). */
+     * is the mode dropdown + Set (ECM's batch modulation apply). */
     {
         HWND row_select_combo;
         int ri;
@@ -5469,23 +5560,36 @@ static void build_controls(HWND hwnd) {
         add_ctrl(hwnd, "BUTTON", "Card Click: Off", BS_OWNERDRAW | WS_TABSTOP,
                  740 + BULK_X_SHIFT, 22, 138, 22, IDC_BULK_TOGGLE_BTN);
 
-        /* Shifted up 30px from their old y (84/116/140) to close the gap
-         * the removed mode combo + Set row left behind - see this
-         * block's own comment above. High/Medium/Low/Off (below) stay
-         * put, since they still can't move any higher without colliding
-         * with the title row above them. */
+        /* Mode dropdown + Set for every selected unit at once (ECM's
+         * bulk modulation apply) - back in the row it had before the
+         * PRN-only build, with the rows below moved back down to their
+         * original y (84/116/140). One password prompt covers the whole
+         * batch for PRN Mode 2/3 and CW - see bulk_apply_mode(). */
+        {
+            HWND bulk_mode_combo = add_ctrl(hwnd, "COMBOBOX", NULL, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP,
+                                             470 + BULK_X_SHIFT, 54, 230, 140, IDC_BULK_MODE_COMBO);
+            int mi;
+            for (mi = 0; mi < PROTO_MODE_COUNT; mi++) {
+                SendMessageA(bulk_mode_combo, CB_ADDSTRING, 0, (LPARAM)proto_mode_label((uint8_t)mi));
+            }
+            SendMessageA(bulk_mode_combo, CB_SETCURSEL, PROTO_MODE_WHITE_NOISE, 0);
+            make_combo_readonly(bulk_mode_combo);
+            add_ctrl(hwnd, "BUTTON", "Set", BS_OWNERDRAW | WS_TABSTOP,
+                     710 + BULK_X_SHIFT, 54, 60, 20, IDC_BULK_SET_BTN);
+        }
+
         add_ctrl(hwnd, "BUTTON", "ON", BS_OWNERDRAW | WS_TABSTOP,
-                 470 + BULK_X_SHIFT, 54, 110, 22, IDC_BULK_ON_BTN);
+                 470 + BULK_X_SHIFT, 84, 110, 22, IDC_BULK_ON_BTN);
         add_ctrl(hwnd, "BUTTON", "OFF", BS_OWNERDRAW | WS_TABSTOP,
-                 590 + BULK_X_SHIFT, 54, 110, 22, IDC_BULK_OFF_BTN);
+                 590 + BULK_X_SHIFT, 84, 110, 22, IDC_BULK_OFF_BTN);
 
         add_ctrl(hwnd, "BUTTON", "Clear", BS_OWNERDRAW | WS_TABSTOP,
-                 470 + BULK_X_SHIFT, 86, 90, 20, IDC_BULK_CLEAR_BTN);
+                 470 + BULK_X_SHIFT, 116, 90, 20, IDC_BULK_CLEAR_BTN);
         /* Select All's real value is the opposite case: select all,
          * then uncheck the few you want left out, instead of clicking
          * 12+ individual checkboxes by hand. */
         add_ctrl(hwnd, "BUTTON", "Select All", BS_OWNERDRAW | WS_TABSTOP,
-                 568 + BULK_X_SHIFT, 86, 90, 20, IDC_BULK_SELECT_ALL_BTN);
+                 568 + BULK_X_SHIFT, 116, 90, 20, IDC_BULK_SELECT_ALL_BTN);
 
         /* Quick-select presets - see bulk_select_row() and
          * IDC_BULK_ROWSELECT_COMBO's comment in resource.h. Applies
@@ -5494,7 +5598,7 @@ static void build_controls(HWND hwnd) {
          * simple. Starts on "Custom" (last item) so it doesn't fire a
          * selection change the instant the window opens. */
         row_select_combo = add_ctrl(hwnd, "COMBOBOX", NULL, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP,
-                                     470 + BULK_X_SHIFT, 110, 188, 120, IDC_BULK_ROWSELECT_COMBO);
+                                     470 + BULK_X_SHIFT, 140, 188, 120, IDC_BULK_ROWSELECT_COMBO);
         for (ri = 0; ri < (int)(sizeof(row_select_items) / sizeof(row_select_items[0])); ri++) {
             SendMessageA(row_select_combo, CB_ADDSTRING, 0, (LPARAM)row_select_items[ri]);
         }
@@ -6509,6 +6613,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             if (id == IDC_BULK_MEDIUM_BTN && code == BN_CLICKED) {
                 bulk_apply_level(LEVEL_MEDIUM);
+                return 0;
+            }
+            if (id == IDC_BULK_SET_BTN && code == BN_CLICKED) {
+                int sel = (int)SendDlgItemMessageA(hwnd, IDC_BULK_MODE_COMBO, CB_GETCURSEL, 0, 0);
+                if (sel >= 0 && sel < PROTO_MODE_COUNT) {
+                    bulk_apply_mode(hwnd, (uint8_t)sel);
+                }
                 return 0;
             }
             if (id == IDC_BULK_LOW_BTN && code == BN_CLICKED) {

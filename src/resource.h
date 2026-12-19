@@ -92,12 +92,9 @@
 #define IDC_TEMPLOG_VIEW_EDIT       1075
 #define IDC_TEMPLOG_VIEW_CLOSE_BTN  1076
 /* Command Panel's Load/Save Config - writes/reads every channel's
- * Output/Level (mode is fixed to Pseudo Random Noise, not saved) to a
- * user-chosen .ini via a real file picker, same commdlg.h pattern
- * browse_and_set_logo() already uses. Direct request, added alongside
- * removing the per-channel/Bulk Actions Mode dropdowns (the app is
- * Pseudo Random Noise only now). See on_save_config_clicked()/
- * on_load_config_clicked() in main.c. */
+ * Output/Level/Mode to a user-chosen .ini via a real file picker, same
+ * commdlg.h pattern browse_and_set_logo() already uses. See
+ * on_save_config_clicked()/on_load_config_clicked() in main.c. */
 #define IDC_LOAD_CONFIG_BTN         1079
 #define IDC_SAVE_CONFIG_BTN         1080
 
@@ -212,10 +209,8 @@
  * tick labels. */
 #define IDC_CH_BASE               2000
 #define IDC_CH_STRIDE             13
-/* No live control at these two offsets anymore - every channel is
- * Pseudo Random Noise only now (direct decision), so the per-card Mode
- * combo + Set button were removed outright. Left defined, unused,
- * rather than renumbering every offset after them. */
+/* Each card's mode dropdown (ECM's PRN Mode 1/2/3 + CW) and its Set
+ * button - see add_channel_card()/on_channel_set_mode_clicked(). */
 #define IDC_CH_MODE_OFFSET        0
 #define IDC_CH_SET_OFFSET         1
 #define IDC_CH_ON_OFFSET          2

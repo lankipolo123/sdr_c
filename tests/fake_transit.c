@@ -14,16 +14,18 @@
  *       one (left out when built with -DFAKE_NO_PASSWORD_EXPORT, to test
  *       an older DLL build without that export)
  *
- * Behaviour is scripted by fake_transit.ini in the CURRENT directory
- * (re-read on every call, so a test can "unplug" the rack mid-run):
+ * Behaviour is scripted by fake_transit.ini in the APP's folder (the
+ * parent of this DLL's dll\ folder - not the current directory, which
+ * the app's own file pickers change), re-read on every call so a test
+ * can "unplug" the rack mid-run:
  *
  *   [fake]
  *   present=1        ; 0 = no rack (connect/check answer DisConnected)
  *   send_code=0      ; what SendCommandToSDR returns (e.g. -2)
  *   password=secret  ; what ValidateDllPassword accepts (empty = none)
  *
- * Every SendCommandToSDR token is appended to fake_transit_sent.log, one
- * per line, so a test can check exactly what the app sent.
+ * Every SendCommandToSDR token is appended to fake_transit_sent.log (same
+ * folder), one per line, so a test can check exactly what the app sent.
  *
  * Build (x64, same as the app):
  *   x86_64-w64-mingw32-gcc -shared -O2 -o Transit.dll tests/fake_transit.c
@@ -33,13 +35,19 @@
 
 #define EXPORT __declspec(dllexport)
 
-static void ini_path(char *out, DWORD size) {
-    DWORD n = GetCurrentDirectoryA(size, out);
-    if (n == 0 || n + 20 >= size) {
-        lstrcpynA(out, "fake_transit.ini", (int)size);
+static char g_app_dir[MAX_PATH]; /* set in DllMain: <app>\ (with the slash) */
+
+static void app_file(char *out, DWORD size, const char *name) {
+    if (lstrlenA(g_app_dir) + lstrlenA(name) + 1 >= (int)size) {
+        lstrcpynA(out, name, (int)size);
         return;
     }
-    lstrcatA(out, "\\fake_transit.ini");
+    lstrcpyA(out, g_app_dir);
+    lstrcatA(out, name);
+}
+
+static void ini_path(char *out, DWORD size) {
+    app_file(out, size, "fake_transit.ini");
 }
 
 static int fake_int(const char *key, int def) {
@@ -124,18 +132,15 @@ EXPORT long CommandTokens(char *in, char *out, long len) {
 EXPORT long SendCommandToSDR(char *cmd, long len) {
     char path[MAX_PATH];
     HANDLE f;
-    DWORD n = GetCurrentDirectoryA(sizeof(path), path);
-    if (n > 0 && n + 24 < sizeof(path)) {
-        DWORD written;
-        lstrcatA(path, "\\fake_transit_sent.log");
-        f = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (f != INVALID_HANDLE_VALUE) {
-            if (cmd != NULL && len > 0) {
-                WriteFile(f, cmd, (DWORD)len, &written, NULL);
-            }
-            WriteFile(f, "\r\n", 2, &written, NULL);
-            CloseHandle(f);
+    DWORD written;
+    app_file(path, sizeof(path), "fake_transit_sent.log");
+    f = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        if (cmd != NULL && len > 0) {
+            WriteFile(f, cmd, (DWORD)len, &written, NULL);
         }
+        WriteFile(f, "\r\n", 2, &written, NULL);
+        CloseHandle(f);
     }
     return fake_int("present", 1) ? fake_int("send_code", 0) : -1;
 }
@@ -154,8 +159,18 @@ EXPORT int ValidateDllPassword(const char *pw) {
 #endif
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
-    (void)inst;
-    (void)reason;
     (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        /* <app>\dll\Transit.dll -> <app>\ */
+        int i, cut = 0, slashes = 0;
+        GetModuleFileNameA(inst, g_app_dir, sizeof(g_app_dir));
+        for (i = lstrlenA(g_app_dir) - 1; i >= 0; i--) {
+            if (g_app_dir[i] == '\\' && ++slashes == 2) {
+                cut = i + 1;
+                break;
+            }
+        }
+        g_app_dir[cut] = '\0';
+    }
     return TRUE;
 }
