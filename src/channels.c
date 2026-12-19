@@ -48,6 +48,11 @@ static int g_last_queued_output[MAX_CHANNELS]; /* -1 unknown, 0 off, 1 on */
 static int g_last_queued_level[MAX_CHANNELS];  /* -1 unknown, else LEVEL_* */
 static int g_last_queued_mode[MAX_CHANNELS];   /* -1 none queued, else PROTO_MODE_* */
 static int g_last_queued_band[MAX_CHANNELS];   /* -1 none queued, else BAND_* */
+static void (*g_tx_hook)(int index, long code);
+
+void channels_set_tx_hook(void (*hook)(int index, long code)) {
+    g_tx_hook = hook;
+}
 
 /* ECM's UL/DL Signal Control values, byte for byte from the frames its
  * Transit.dll builds for its X#UL<n>/X#DL<n> tokens (decoded from the
@@ -438,6 +443,9 @@ void channels_poll(void) {
     if (g_queue_len > 0) {
         SendRequest *req = &g_queue[g_queue_head];
         conn_send(g_conn, req->frame.data, req->frame.len);
+        if (g_tx_hook) {
+            g_tx_hook(req->channel_index, g_conn->last_send_code);
+        }
         g_inflight_req = *req;
         g_inflight = true;
         g_settle_deadline = GetTickCount() + CHANNEL_SEND_SETTLE_MS;

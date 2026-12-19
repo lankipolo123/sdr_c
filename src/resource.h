@@ -115,6 +115,11 @@
 #define IDC_MODE_PW_EDIT            1085
 #define IDC_MODE_PW_ERROR           1086
 
+/* ECM's TX LINK strip at the top of the Activity Log panel - the last 40
+ * frames handed to Transit.dll, green = SendCommandToSDR accepted it,
+ * red = it returned an error. Owner-drawn STATIC, see draw_tx_link(). */
+#define IDC_TX_LINK_GRAPH           1087
+
 #define IDC_LOG_LISTBOX      1020
 #define IDC_LOG_CLEAR_BTN    1021
 /* Opens a bigger, dedicated popup window showing the whole log as one

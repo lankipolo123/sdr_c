@@ -3404,6 +3404,125 @@ static void ui_refresh_band_controls(int idx) {
     }
 }
 
+/* ---- ECM's TX LINK strip ----
+ * The last TX_HISTORY_LEN frames handed to Transit.dll, oldest first, as
+ * a step line: high + green dot = SendCommandToSDR accepted it, low +
+ * red dot = it returned ECM's -1/-2/-3. It only says whether the DLL
+ * took the frame - there's still no reply from the rack itself. A unit's
+ * result is logged when it CHANGES (not on every send), in ECM's words. */
+#define TX_HISTORY_LEN 40
+static struct { long code; int unit; } g_tx_history[TX_HISTORY_LEN];
+static int g_tx_count;            /* entries filled, up to TX_HISTORY_LEN */
+static int g_tx_next;             /* ring write position */
+static long g_tx_last_code[MAX_CHANNELS];
+static bool g_tx_seen[MAX_CHANNELS];
+
+static const char *describe_send_result(long code) {
+    switch (code) {
+        case -1: return "Command Failed: Hardware Disconnected or Write Error (-1)";
+        case -2: return "Command Failed: Parsing Error / Invalid Hex Token (-2)";
+        case -3: return "Command Rejected: Invalid Command String / Channel-Frequency Mismatch (-3)";
+        default: return code < 0 ? "Command Failed: unknown error" : "Command accepted";
+    }
+}
+
+static void tx_on_result(int index, long code) {
+    bool ok = code >= 0;
+    char line[128];
+    g_tx_history[g_tx_next].code = code;
+    g_tx_history[g_tx_next].unit = index + 1;
+    g_tx_next = (g_tx_next + 1) % TX_HISTORY_LEN;
+    if (g_tx_count < TX_HISTORY_LEN) {
+        g_tx_count++;
+    }
+    if (!ok && (!g_tx_seen[index] || g_tx_last_code[index] != code)) {
+        if (code >= -3) {
+            wsprintfA(line, "Unit %d: %s", index + 1, describe_send_result(code));
+        } else {
+            wsprintfA(line, "Unit %d: Command Failed: unknown error (%ld)", index + 1, code);
+        }
+        log_add_status_change(line);
+    } else if (ok && g_tx_seen[index] && g_tx_last_code[index] < 0) {
+        wsprintfA(line, "Unit %d: commands accepted again", index + 1);
+        log_add_status_change(line);
+    }
+    g_tx_seen[index] = true;
+    g_tx_last_code[index] = code;
+    InvalidateRect(GetDlgItem(g_hwnd, IDC_TX_LINK_GRAPH), NULL, FALSE);
+}
+
+static void draw_tx_link(const DRAWITEMSTRUCT *dis) {
+    static const char caption[] = "TX LINK (GREEN: ACK | RED: ERR / -1)";
+    int w = dis->rcItem.right - dis->rcItem.left;
+    int h = dis->rcItem.bottom - dis->rcItem.top;
+    HDC mem = CreateCompatibleDC(dis->hDC);
+    HBITMAP bmp = CreateCompatibleBitmap(dis->hDC, w, h);
+    HBITMAP old_bmp = (HBITMAP)SelectObject(mem, bmp);
+    HFONT old_font = (HFONT)SelectObject(mem, g_small_font);
+    HPEN border = CreatePen(PS_SOLID, 1, COLOR_APP_PANEL_BORDER);
+    HPEN dashed = CreatePen(PS_DOT, 1, COLOR_APP_PANEL_BORDER);
+    HPEN line_pen = CreatePen(PS_SOLID, 1, COLOR_APP_MUTED);
+    HBRUSH ok_brush = CreateSolidBrush(COLOR_APP_CONNECTED);
+    HBRUSH err_brush = CreateSolidBrush(COLOR_APP_DISCONNECTED);
+    HPEN old_pen;
+    HBRUSH old_brush;
+    RECT r;
+    int left = 8, right = w - 9, high_y = 22, low_y = h - 8;
+    int i, prev_x = 0, prev_y = 0;
+
+    r.left = 0; r.top = 0; r.right = w; r.bottom = h;
+    FillRect(mem, &r, g_brush_panel);
+    old_pen = (HPEN)SelectObject(mem, border);
+    old_brush = (HBRUSH)SelectObject(mem, g_brush_field);
+    RoundRect(mem, 0, 0, w, h, 10, 10);
+
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, COLOR_APP_MUTED);
+    r.left = 8; r.top = 4; r.right = w - 8; r.bottom = 18;
+    DrawTextA(mem, caption, -1, &r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+
+    SelectObject(mem, dashed);
+    MoveToEx(mem, left, low_y, NULL);
+    LineTo(mem, right, low_y);
+
+    /* Newest on the right edge, one slot per send, like ECM's deque(maxlen=40). */
+    SelectObject(mem, line_pen);
+    for (i = 0; i < g_tx_count; i++) {
+        int slot = (g_tx_next - g_tx_count + i + TX_HISTORY_LEN) % TX_HISTORY_LEN;
+        int x = right - (g_tx_count - 1 - i) * (right - left) / (TX_HISTORY_LEN - 1);
+        int y = g_tx_history[slot].code >= 0 ? high_y : low_y;
+        if (i > 0) {
+            MoveToEx(mem, prev_x, prev_y, NULL);
+            LineTo(mem, x, prev_y);
+            LineTo(mem, x, y);
+        }
+        prev_x = x;
+        prev_y = y;
+    }
+    SelectObject(mem, GetStockObject(NULL_PEN));
+    for (i = 0; i < g_tx_count; i++) {
+        int slot = (g_tx_next - g_tx_count + i + TX_HISTORY_LEN) % TX_HISTORY_LEN;
+        int x = right - (g_tx_count - 1 - i) * (right - left) / (TX_HISTORY_LEN - 1);
+        bool ok = g_tx_history[slot].code >= 0;
+        int y = ok ? high_y : low_y;
+        SelectObject(mem, ok ? ok_brush : err_brush);
+        Ellipse(mem, x - 3, y - 3, x + 4, y + 4);
+    }
+
+    BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_brush);
+    SelectObject(mem, old_pen);
+    SelectObject(mem, old_font);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteObject(border);
+    DeleteObject(dashed);
+    DeleteObject(line_pen);
+    DeleteObject(ok_brush);
+    DeleteObject(err_brush);
+    DeleteDC(mem);
+}
+
 /* A band button click (the button is only clickable when the switch is
  * allowed - see ui_refresh_band_controls()). The applied result is
  * logged when the send settles ("Band -> Uplink (725 MHz)"). */
@@ -5834,8 +5953,12 @@ static void build_controls(HWND hwnd) {
      * everywhere else two buttons sit side by side on this panel. */
     add_ctrl(hwnd, "BUTTON", "View Full", BS_OWNERDRAW | WS_TABSTOP,
              SIDEBAR_X + SIDEBAR_W - 12 - 60 - 8 - 76, LOG_PANEL_Y + 8, 76, 20, IDC_LOG_VIEW_BTN);
+    /* ECM's TX LINK strip, between the header and the log lines it
+     * summarizes - see draw_tx_link(). The listbox gives up 50px for it. */
+    add_ctrl(hwnd, "STATIC", NULL, SS_OWNERDRAW,
+             22, LOG_PANEL_Y + 34, SIDEBAR_W + SIDEBAR_X - 34, 44, IDC_TX_LINK_GRAPH);
     add_ctrl(hwnd, "LISTBOX", NULL, LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP | WS_BORDER,
-             22, LOG_PANEL_Y + 34, SIDEBAR_W + SIDEBAR_X - 34, LOG_PANEL_H - 46, IDC_LOG_LISTBOX);
+             22, LOG_PANEL_Y + 84, SIDEBAR_W + SIDEBAR_X - 34, LOG_PANEL_H - 96, IDC_LOG_LISTBOX);
     /* WS_HSCROLL alone does nothing on a listbox until it's told how far
      * there is to scroll - a long line (like a warning with a Win32
      * error message appended, see ui_show_warning_with_last_error())
@@ -6195,7 +6318,8 @@ static void relayout_for_size(HWND hwnd, int client_w, int client_h) {
 
     MoveWindow(g_log_header_icon, 22, log_y + 10, 14, 14, FALSE);
     MoveWindow(g_log_header_lbl, 40, log_y + 10, 200, 18, FALSE);
-    MoveWindow(GetDlgItem(hwnd, IDC_LOG_LISTBOX), 22, log_y + 34, sidebar_w + SIDEBAR_X - 34, LOG_PANEL_H - 46, FALSE);
+    MoveWindow(GetDlgItem(hwnd, IDC_TX_LINK_GRAPH), 22, log_y + 34, sidebar_w + SIDEBAR_X - 34, 44, FALSE);
+    MoveWindow(GetDlgItem(hwnd, IDC_LOG_LISTBOX), 22, log_y + 84, sidebar_w + SIDEBAR_X - 34, LOG_PANEL_H - 96, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_LOG_CLEAR_BTN), SIDEBAR_X + sidebar_w - 12 - 60, log_y + 8, 60, 20, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_LOG_VIEW_BTN), SIDEBAR_X + sidebar_w - 12 - 60 - 8 - 76, log_y + 8, 76, 20, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_SPECTRUM_UNIT_COMBO), 236, SIDEBAR_CONTENT_TOP + 8, 56, 140, FALSE);
@@ -6333,6 +6457,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ccb.on_error = conn_on_error;
             conn_init(&g_conn, ccb);
             channels_init(&g_conn);
+            channels_set_tx_hook(tx_on_result);
             /* load_channel_settings() intentionally NOT called - direct
              * decision: every launch starts every channel at its plain
              * channels_init() defaults (White Noise, OFF) regardless of
@@ -6967,6 +7092,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 rc.left += 16;
                 DrawTextA(dis->hDC, text, lstrlenA(text), &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(dis->hDC, old_font);
+                return TRUE;
+            }
+            if (dis->CtlType == ODT_STATIC && dis->CtlID == IDC_TX_LINK_GRAPH) {
+                draw_tx_link(dis);
                 return TRUE;
             }
             if (dis->CtlType == ODT_BUTTON) {

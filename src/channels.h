@@ -119,3 +119,8 @@ int channel_bandwidth_mhz(int index);
 /* Call every timer tick: starts the next queued send if the bus is free,
  * and applies a settled send's state once its settle delay has passed. */
 void channels_poll(void);
+
+/* Called once per frame actually handed to the DLL, with
+ * SendCommandToSDR's result (see Connection.last_send_code): >= 0 =
+ * accepted, < 0 = ECM's -1/-2/-3 error codes. For the TX LINK strip. */
+void channels_set_tx_hook(void (*hook)(int index, long code));

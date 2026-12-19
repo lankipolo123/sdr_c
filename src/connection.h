@@ -25,6 +25,11 @@ struct Connection {
     ProtoParser parser;
     bool connected;
     ConnectionCallbacks cb;
+    /* SendCommandToSDR's result for the last conn_send(): the first
+     * negative code any byte got (the frame didn't go out cleanly), else
+     * the last byte's. -1 (ECM's "Hardware Disconnected or Write Error")
+     * when there was no connection to send on. */
+    long last_send_code;
 };
 
 void conn_init(Connection *conn, ConnectionCallbacks cb);
