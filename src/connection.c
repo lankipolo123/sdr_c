@@ -98,6 +98,7 @@ bool conn_is_connected(const Connection *conn) {
 bool conn_send(Connection *conn, const uint8_t *data, uint8_t len) {
     int i;
 
+    conn->last_send_code = -1;
     if (!conn_is_connected(conn)) {
         if (conn->cb.on_error) {
             conn->cb.on_error("Cannot send: not connected", conn->cb.ctx);
@@ -106,6 +107,7 @@ bool conn_send(Connection *conn, const uint8_t *data, uint8_t len) {
     }
 
     for (i = 0; i < len; i++) {
+        long code;
         char hex[4];
         char token[TRANSIT_BUF_SIZE];
 
@@ -116,7 +118,10 @@ bool conn_send(Connection *conn, const uint8_t *data, uint8_t len) {
         if (token[0] == '\0' || (token[0] == '?' && token[1] == '?' && token[2] == '\0')) {
             lstrcpynA(token, hex, (int)sizeof(token));
         }
-        conn->dll.send_command_to_sdr(token, (long)lstrlenA(token));
+        code = conn->dll.send_command_to_sdr(token, (long)lstrlenA(token));
+        if (i == 0 || conn->last_send_code >= 0) {
+            conn->last_send_code = code; /* keeps the first error, else the latest */
+        }
     }
 
     if (conn->cb.on_raw_tx) {

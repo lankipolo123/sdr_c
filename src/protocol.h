@@ -63,6 +63,12 @@ int proto_bandwidth_mhz(uint8_t code);
 int proto_power_code(int db);
 int proto_power_db(uint8_t code);
 const char *proto_mode_name(uint8_t mode);
+/* ECM Management System's names for the same 4 modes - what the mode
+ * dropdowns show: "PRN Mode 1", "PRN Mode 2", "PRN Mode 3", "CW".
+ * proto_mode_name() stays the long description ("Linear Sweep" etc.). */
+const char *proto_mode_label(uint8_t mode);
+/* ECM gates every mode except PRN Mode 1 behind Transit.dll's password. */
+bool proto_mode_needs_password(uint8_t mode);
 
 /* ---- parsing ---- */
 

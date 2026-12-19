@@ -92,12 +92,9 @@
 #define IDC_TEMPLOG_VIEW_EDIT       1075
 #define IDC_TEMPLOG_VIEW_CLOSE_BTN  1076
 /* Command Panel's Load/Save Config - writes/reads every channel's
- * Output/Level (mode is fixed to Pseudo Random Noise, not saved) to a
- * user-chosen .ini via a real file picker, same commdlg.h pattern
- * browse_and_set_logo() already uses. Direct request, added alongside
- * removing the per-channel/Bulk Actions Mode dropdowns (the app is
- * Pseudo Random Noise only now). See on_save_config_clicked()/
- * on_load_config_clicked() in main.c. */
+ * Output/Level/Mode to a user-chosen .ini via a real file picker, same
+ * commdlg.h pattern browse_and_set_logo() already uses. See
+ * on_save_config_clicked()/on_load_config_clicked() in main.c. */
 #define IDC_LOAD_CONFIG_BTN         1079
 #define IDC_SAVE_CONFIG_BTN         1080
 
@@ -108,6 +105,52 @@
  * See close_confirm_dlg_proc()/WM_CLOSE in main.c. */
 #define IDD_CLOSE_CONFIRM           1081
 #define IDC_CLOSE_KEEP_RUNNING_BTN  1082
+
+/* ECM's password prompt for PRN Mode 2/3 and CW (every mode but PRN
+ * Mode 1) - checked by Transit.dll itself (ValidateDllPassword, or the
+ * older build's GetDllPassword). Plain native dialog, same as
+ * IDD_CLOSE_CONFIRM. See request_mode_password() in main.c. */
+#define IDD_MODE_PASSWORD           1083
+#define IDC_MODE_PW_PROMPT          1084
+#define IDC_MODE_PW_EDIT            1085
+#define IDC_MODE_PW_ERROR           1086
+
+/* ECM's TX LINK strip at the top of the Activity Log panel - the last 40
+ * frames handed to Transit.dll, green = SendCommandToSDR accepted it,
+ * red = it returned an error. Owner-drawn STATIC, see draw_tx_link(). */
+#define IDC_TX_LINK_GRAPH           1087
+
+/* ECM's Channel Uptime History - each unit's last 5 ON sessions (length
+ * + date), kept in the app's .ini. Button in the Activity Log header;
+ * plain read-only text window like the Activity Log's full view. See
+ * on_uptime_history_clicked() in main.c. */
+#define IDC_UPTIME_HISTORY_BTN      1088
+#define IDC_UPTIME_VIEW_EDIT        1089
+#define IDC_UPTIME_VIEW_CLOSE_BTN   1090
+
+/* ECM's "Save Tactical System Report" - a CSV of every unit's state plus
+ * the Activity Log. Commands panel, beside Reset to Default. See
+ * on_save_report_clicked() in main.c. */
+#define IDC_SAVE_REPORT_BTN         1091
+
+/* ECM's alert sounds - its own alarm/normal.wav, high.wav and error.wav,
+ * embedded as WAVE resources (app.rc) and played with PlaySound - and
+ * the Sound: On/Off toggle under Highest Temps. See play_sound(). */
+#define IDC_SOUND_TOGGLE_BTN        1092
+#define IDW_SOUND_NORMAL            3001
+#define IDW_SOUND_HIGH              3002
+#define IDW_SOUND_ERROR             3003
+
+/* ECM's hardware-drop alarm box (modeless - the 5s reconnect keeps
+ * running while it's up, and it closes itself when the rack is back).
+ * See on_hardware_dropped() in main.c. */
+#define IDD_DROP_ALARM              1093
+#define IDC_DROP_ALARM_ICON         1094
+
+/* ECM's editable company name - click the wordmark under the logo for
+ * this "Update Name" prompt. See on_company_name_clicked() in main.c. */
+#define IDD_COMPANY_NAME            1095
+#define IDC_COMPANY_NAME_EDIT       1096
 
 #define IDC_LOG_LISTBOX      1020
 #define IDC_LOG_CLEAR_BTN    1021
@@ -202,11 +245,9 @@
  * status line, and a vertical level trackbar with High/Medium/Low/Off
  * tick labels. */
 #define IDC_CH_BASE               2000
-#define IDC_CH_STRIDE             13
-/* No live control at these two offsets anymore - every channel is
- * Pseudo Random Noise only now (direct decision), so the per-card Mode
- * combo + Set button were removed outright. Left defined, unused,
- * rather than renumbering every offset after them. */
+#define IDC_CH_STRIDE             16 /* was 13 - +3 for the band buttons */
+/* Each card's mode dropdown (ECM's PRN Mode 1/2/3 + CW) and its Set
+ * button - see add_channel_card()/on_channel_set_mode_clicked(). */
 #define IDC_CH_MODE_OFFSET        0
 #define IDC_CH_SET_OFFSET         1
 #define IDC_CH_ON_OFFSET          2
@@ -244,3 +285,9 @@
  * gauge. Direct request, added alongside the spectrum plot's real
  * frequency axis labels. */
 #define IDC_CH_FREQ_OFFSET        12
+/* ECM's FL/UL/DL band buttons (FL/T1/T2 on Unit 7) - only created on
+ * Units 1, 2, 3, 5, 6 and 7. FL/UL/DL = +0/+1/+2 (BAND_* in channels.h).
+ * See ui_refresh_band_controls() in main.c. */
+#define IDC_CH_BAND_FL_OFFSET     13
+#define IDC_CH_BAND_UL_OFFSET     14
+#define IDC_CH_BAND_DL_OFFSET     15

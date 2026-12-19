@@ -41,6 +41,14 @@
  * against real connected hardware before trusting this; if it turns out
  * backwards (nonzero = wrong) or the argument isn't what's guessed here,
  * unlock_cw() will need a one-line fix once that's known.
+ *
+ * CONFIRMED 2026-12-19 by decompiling ECM Management System's Transit.dll
+ * (linker date 2026-12-01): ValidateDllPassword takes the candidate
+ * password (const char *), hashes it and returns 1 if it's right, 0 if
+ * not (a C++ bool - read only the low byte). It does NOT touch the
+ * dongle, so it works disconnected - the flat 0 above was just a wrong
+ * password. Used by request_mode_password() in main.c (PRN Mode 2/3, CW).
+ * See CLAUDE.md "What ECM's Transit.dll actually does" for the rest.
  */
 #pragma once
 #include <windows.h>

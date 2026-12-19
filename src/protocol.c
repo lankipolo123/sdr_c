@@ -128,6 +128,21 @@ const char *proto_mode_name(uint8_t mode) {
     return NULL;
 }
 
+static const char *const MODE_LABELS[PROTO_MODE_COUNT] = {
+    "PRN Mode 1", "PRN Mode 2", "PRN Mode 3", "CW"
+};
+
+const char *proto_mode_label(uint8_t mode) {
+    if (mode < PROTO_MODE_COUNT) {
+        return MODE_LABELS[mode];
+    }
+    return NULL;
+}
+
+bool proto_mode_needs_password(uint8_t mode) {
+    return mode != PROTO_MODE_WHITE_NOISE && mode < PROTO_MODE_COUNT;
+}
+
 /* ---- parsing ---- */
 
 void proto_parser_init(ProtoParser *p) {

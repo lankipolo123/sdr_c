@@ -27,7 +27,10 @@ Each of the 16 channel cards matches the pattern used by
 
 - Mode combo + an explicit **Set** button - selecting a mode is
   local/uncommitted until Set is clicked, never applied on selection
-  alone.
+  alone. Modes use ECM Management System's names (PRN Mode 1/2/3, CW);
+  PRN Mode 2/3 and CW ask for Transit.dll's password first.
+- FL/UL/DL band buttons (FL/T1/T2 on Unit 7) on Units 1, 2, 3, 5, 6
+  and 7, sending ECM's own uplink/downlink frequencies.
 - Two separate **ON**/**OFF** power buttons (not one toggle) - whichever
   is active gets a solid fill (green ON / red OFF).
 - A status line reading `SENDING...` / `<LEVEL>` / `STANDBY`.
@@ -42,6 +45,15 @@ either. Bandwidth is rounded to the nearest of the hardware protocol's
 of them (see the comment above `CHANNEL_BANDWIDTH_MHZ` in
 `channels.c`). Mode and power level are also real per-channel
 selections, same as before.
+
+## Features ported from ECM Management System
+
+The company's newer ECM app (reverse-engineered) contributed: the mode
+dropdown + password gate, bulk mode Set, FL/UL/DL bands, the TX LINK
+strip and ECM's send-error wording, Channel Uptime History, Save Report
+(CSV), temperature status tiers under AVG TEMP, ECM's alert sounds with a
+Sound: On/Off toggle, the hardware-drop alarm, a single-instance guard and
+an editable company name (click the wordmark). See CLAUDE.md for details.
 
 ## DLL integration
 

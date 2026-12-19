@@ -473,6 +473,24 @@ static HICON g_default_icon_small;
 static ULONGLONG g_channel_uptime_base_seconds[MAX_CHANNELS];
 static ULONGLONG g_channel_on_since_ms[MAX_CHANNELS];
 static bool g_channel_on_prev[MAX_CHANNELS];
+
+/* ECM's Channel Uptime History: each unit's last SESSION_HISTORY_LEN
+ * completed ON sessions, newest first - how long it ran and the date it
+ * ended. Unlike the running uptime above (in memory only, by design),
+ * this is a record: written to the app's .ini every time a session ends
+ * (History1..5 under [UnitN]) and read back at launch for the Uptime
+ * History window - it never changes what any unit does. */
+#define SESSION_HISTORY_LEN 5
+typedef struct {
+    ULONGLONG seconds;
+    char date[12]; /* MM/DD/YYYY */
+} UptimeSession;
+static UptimeSession g_session_history[MAX_CHANNELS][SESSION_HISTORY_LEN];
+static int g_session_count[MAX_CHANNELS];
+static HWND g_uptime_view_hwnd;
+static void record_session(int idx, ULONGLONG seconds); /* defined after get_ini_path() */
+static void format_uptime(char *out, ULONGLONG total_seconds);
+static ULONGLONG channel_uptime_seconds(int idx);
 static int g_uptime_tick_counter;
 
 static WNDPROC g_panel_orig_proc;
@@ -555,6 +573,17 @@ static int g_spectrum_unit;
  * have a retrievable control ID (channel_*_id() covers everything else
  * per-card - GetDlgItem() finds those directly). */
 static HWND g_header_panel;
+
+/* ECM's editable company name - the wordmark under the logo (and the
+ * system report's heading). [Branding] CompanyName in the .ini, HELIX
+ * DEFENSE by default. Click the wordmark to change it. */
+static char g_company_name[48] = "HELIX DEFENSE";
+/* The wordmark's rect in main-window client coordinates (the header
+ * panel sits at SIDEBAR_X,6 and draws it at 20,118-250,142). */
+#define WORDMARK_LEFT   (SIDEBAR_X + 20)
+#define WORDMARK_TOP    (6 + 118)
+#define WORDMARK_RIGHT  (SIDEBAR_X + 250)
+#define WORDMARK_BOTTOM (6 + 142)
 static HWND g_quick_panel_label; /* "Commands" - leftmost column of the same
                                    * content row as AVG TEMP/Highest Temp Today/
                                    * Mode, same Y as their captions, centered over
@@ -599,12 +628,13 @@ static HWND g_log_header_lbl;
 static HWND g_card_panel[MAX_CHANNELS];
 static HWND g_card_icon[MAX_CHANNELS];
 static HWND g_card_header[MAX_CHANNELS];
-static HWND g_card_mode_lbl[MAX_CHANNELS]; /* fixed "Pseudo Random Noise" label
-                                              * in each card's old mode-combo
-                                              * slot - every channel runs the
-                                              * same mode now, so this is just
-                                              * a static indicator, not a live
-                                              * combo/Set readout anymore */
+/* Each channel's mode dropdown's readonly-theming overlay windows (see
+ * make_combo_readonly_ex) - separate sibling windows, not children of
+ * the combo, so they have to be moved (position_channel_card()) and
+ * repainted (ui_invalidate_card()) alongside it explicitly. The
+ * dropdown itself is back (ECM's PRN Mode 1/2/3 + CW, direct request),
+ * replacing the fixed "Pseudo Random Noise" label it gave way to. */
+static HWND g_card_combo_overlays[MAX_CHANNELS][5];
 static HWND g_sensor_heatmap;
 static bool g_layout_ready; /* true once build_controls() has run - WM_SIZE
                               * fires during window creation, before that */
@@ -825,6 +855,26 @@ static void make_combo_readonly(HWND combo) {
     make_combo_readonly_ex(combo, NULL);
 }
 
+/* Moves a readonly combo's 5 overlays (from make_combo_readonly_ex) onto
+ * the combo's CURRENT rect - they're separate sibling windows, so moving
+ * the combo leaves them behind. Re-derived from the combo's own
+ * post-move GetWindowRect (its closed height is whatever the font
+ * renders, not a fixed number), same math as make_combo_readonly_ex. */
+static void place_combo_overlays(HWND parent, HWND combo, HWND overlays[5]) {
+    RECT crc;
+    int cw, ch, arrow_w;
+    GetWindowRect(combo, &crc);
+    MapWindowPoints(HWND_DESKTOP, parent, (POINT *)&crc, 2);
+    cw = crc.right - crc.left;
+    ch = crc.bottom - crc.top;
+    arrow_w = GetSystemMetrics(SM_CXVSCROLL) + ARROW_OVERLAY_PAD_PX;
+    if (overlays[0]) MoveWindow(overlays[0], crc.right - arrow_w, crc.top, arrow_w, ch, FALSE);
+    if (overlays[1]) MoveWindow(overlays[1], crc.left, crc.top, cw, COMBO_BORDER_PX, FALSE);
+    if (overlays[2]) MoveWindow(overlays[2], crc.left, crc.bottom - COMBO_BORDER_PX, cw, COMBO_BORDER_PX, FALSE);
+    if (overlays[3]) MoveWindow(overlays[3], crc.left, crc.top, COMBO_BORDER_PX, ch, FALSE);
+    if (overlays[4]) MoveWindow(overlays[4], crc.right - COMBO_BORDER_PX, crc.top, COMBO_BORDER_PX, ch, FALSE);
+}
+
 /* Forward declaration - defined further down, but panel_subclass_proc
  * below needs it for the header's logo mark. */
 static void draw_app_logo_mark(HDC hdc, int cx, int cy, int scale);
@@ -1041,7 +1091,38 @@ static LRESULT CALLBACK panel_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, 
             old_extra = SetTextCharacterExtra(hdc, 3);
             SetTextColor(hdc, COLOR_APP_TEXT);
             SetBkMode(hdc, TRANSPARENT);
-            DrawTextA(hdc, "HELIX DEFENSE", -1, &wm_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            /* The editable company name (ECM's EditableCompanyLabel) -
+             * the default HELIX DEFENSE draws exactly as before; a
+             * longer name loses the letter-spacing first, then shrinks
+             * the font until it fits the same rect (ECM's paintEvent
+             * does the same), so the header never shifts. */
+            {
+                SIZE sz;
+                HFONT fitted = NULL;
+                int len = lstrlenA(g_company_name);
+                int width = wm_rc.right - wm_rc.left - 4;
+                GetTextExtentPoint32A(hdc, g_company_name, len, &sz);
+                if (sz.cx > width) {
+                    SetTextCharacterExtra(hdc, 0);
+                    GetTextExtentPoint32A(hdc, g_company_name, len, &sz);
+                }
+                if (sz.cx > width) {
+                    int px;
+                    for (px = 15; px >= 8; px--) {
+                        HFONT f = CreateFontA(-px, 0, 0, 0, FW_BLACK, FALSE, FALSE, FALSE,
+                                              ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                              DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+                        SelectObject(hdc, f);
+                        if (fitted) DeleteObject(fitted);
+                        fitted = f;
+                        GetTextExtentPoint32A(hdc, g_company_name, len, &sz);
+                        if (sz.cx <= width) break;
+                    }
+                }
+                DrawTextA(hdc, g_company_name, -1, &wm_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                SelectObject(hdc, old_font);
+                if (fitted) DeleteObject(fitted);
+            }
             SetTextCharacterExtra(hdc, old_extra);
             SelectObject(hdc, old_font);
         }
@@ -1623,6 +1704,28 @@ static void alpha_fill_rect(HDC hdc, RECT r, COLORREF color, BYTE alpha) {
  * like the glyphs, then gradient_fill_rect paints through it - the
  * same building block SetTextColor can't do (GDI text is always a
  * single flat color otherwise). */
+/* ECM's temperature status tiers - see update_temp_status(). */
+static const char *const TEMP_TIER_NAMES[5] = { "OPTIMAL", "NORMAL", "LOW ALERT", "WARNING", "CRITICAL" };
+
+static int temp_tier_for(float avg_c) {
+    if (avg_c >= 40.0f) return 4;
+    if (avg_c >= 35.0f) return 3;
+    if (avg_c >= 32.0f) return 2;
+    if (avg_c >= 28.0f) return 1;
+    return 0;
+}
+
+static COLORREF temp_tier_color(int tier) {
+    switch (tier) {
+        case 4: return RGB(0xEF, 0x44, 0x44);
+        case 3: return RGB(0xF9, 0x73, 0x16);
+        case 2: return RGB(0xF5, 0x9E, 0x0B);
+        case 1: return RGB(0x10, 0xB9, 0x81);
+        case 0: return RGB(0x38, 0xBD, 0xF8);
+        default: return COLOR_APP_MUTED;
+    }
+}
+
 static LRESULT CALLBACK avg_temp_block_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_ERASEBKGND) {
         return 1;
@@ -1638,6 +1741,7 @@ static LRESULT CALLBACK avg_temp_block_subclass_proc(HWND hwnd, UINT msg, WPARAM
         HFONT old_font;
         SIZE text_size;
         int text_x, text_y;
+        int tier_top = 0;
         HRGN text_rgn;
 
         hdc = BeginPaint(hwnd, &ps);
@@ -1654,7 +1758,24 @@ static LRESULT CALLBACK avg_temp_block_subclass_proc(HWND hwnd, UINT msg, WPARAM
             text_len = lstrlenA(text);
             GetTextExtentPoint32A(hdc, text, text_len, &text_size);
             text_x = rc.left + ((rc.right - rc.left) - text_size.cx) / 2;
-            text_y = rc.top + ((rc.bottom - rc.top) - text_size.cy) / 2;
+            /* Centre the digits and ECM's status word under them as one
+             * block - by the digits' real height (ascent minus internal
+             * leading), not the huge font's cell, which has a lot of
+             * empty space below the baseline that pushed the word off
+             * the bottom. */
+            {
+                TEXTMETRICA tm;
+                SIZE tier_size;
+                int cap_h, block_h;
+                GetTextMetricsA(hdc, &tm);
+                SelectObject(hdc, g_header_font);
+                GetTextExtentPoint32A(hdc, "CRITICAL", 8, &tier_size);
+                SelectObject(hdc, g_huge_font);
+                cap_h = tm.tmAscent - tm.tmInternalLeading;
+                block_h = cap_h + 10 + tier_size.cy;
+                text_y = rc.top + ((rc.bottom - rc.top) - block_h) / 2 - tm.tmInternalLeading;
+                tier_top = text_y + tm.tmAscent + 10;
+            }
 
             SetBkMode(hdc, TRANSPARENT);
             BeginPath(hdc);
@@ -1666,6 +1787,20 @@ static LRESULT CALLBACK avg_temp_block_subclass_proc(HWND hwnd, UINT msg, WPARAM
                 gradient_fill_rect(hdc, rc, vivid_thermal_color(0.0f), vivid_thermal_color(1.0f), false);
                 SelectClipRgn(hdc, NULL);
                 DeleteObject(text_rgn);
+            }
+            /* ECM's status word under the number, in its tier color. */
+            {
+                int tier = temp_tier_for(avg_c);
+                RECT tier_rc = rc;
+                tier_rc.top = tier_top;
+                /* Left-aligned under the number's first digit, not
+                 * centred: at ~1920px wide the Highest Temp Today block
+                 * overlaps this block's right part (an existing layout
+                 * clash, see relayout_for_size()) and would cut it off. */
+                tier_rc.left = text_x + 4;
+                SelectObject(hdc, g_header_font);
+                SetTextColor(hdc, temp_tier_color(tier));
+                DrawTextA(hdc, TEMP_TIER_NAMES[tier], -1, &tier_rc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
             }
         } else {
             /* Plain muted text at g_header_font (13pt, matches the "AVG
@@ -1684,6 +1819,11 @@ static LRESULT CALLBACK avg_temp_block_subclass_proc(HWND hwnd, UINT msg, WPARAM
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, COLOR_APP_MUTED);
             TextOutA(hdc, text_x, text_y, text, text_len);
+            {
+                RECT tier_rc = rc;
+                tier_rc.top = text_y + text_size.cy + 6;
+                DrawTextA(hdc, "NO DATA", -1, &tier_rc, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            }
         }
         SelectObject(hdc, old_font);
 
@@ -2281,6 +2421,23 @@ static void log_add_status_change(const char *message) {
     char tagged[144];
     wsprintfA(tagged, "[%s] %s", get_computer_name_cached(), message);
     log_add(tagged);
+}
+
+/* ---- ECM's alert sounds ----
+ * ECM Management System's own normal/high/error tones (embedded WAVE
+ * resources, see app.rc), played asynchronously - a newer sound cuts off
+ * one still playing, like ECM's single pygame channel. HIGH for anything
+ * that lands on High power, NORMAL for other changes, ERROR for refusals
+ * and alarms. Muted by the Sound: On/Off toggle ([Sound] Enabled). */
+enum { SOUND_NORMAL, SOUND_HIGH, SOUND_ERROR };
+static bool g_sound_enabled = true;
+
+static void play_sound(int which) {
+    int id = which == SOUND_HIGH ? IDW_SOUND_HIGH : which == SOUND_ERROR ? IDW_SOUND_ERROR : IDW_SOUND_NORMAL;
+    if (!g_sound_enabled) {
+        return;
+    }
+    PlaySoundA(MAKEINTRESOURCEA(id), g_hinst, SND_RESOURCE | SND_ASYNC | SND_NODEFAULT);
 }
 
 /* Forward declaration - defined below, needs log_add() to already
@@ -2948,9 +3105,76 @@ static bool g_launch_power_on_done; /* one-shot - only the FIRST RS422
                                       * which shouldn't silently power
                                       * everything back on unasked). */
 
+/* ---- ECM's hardware-drop alarm ----
+ * conn_poll() already re-checks the link (CheckConnection) every tick and
+ * disconnects when the rack stops answering, and the poll timer already
+ * retries the connection every 5s while it's down. What ECM adds is the
+ * alarm: a working link lost WITHOUT anyone asking (not the Disconnect
+ * button, not closing the app - those set g_expected_disconnect first)
+ * logs ECM's CRITICAL ALARM line, plays the error tone, shows "Link
+ * Dropped" and ECM's warning box; when the retry gets it back, "RECONNECT
+ * SUCCESS" is logged and the box closes. Status only - nothing is turned
+ * back on by a reconnect (the launch power-on is first-connect-only). */
+static bool g_was_connected;
+static bool g_expected_disconnect;
+static bool g_link_dropped;
+static HWND g_drop_alarm;
+
+static INT_PTR CALLBACK drop_alarm_dlg_proc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    (void)lParam;
+    switch (msg) {
+        case WM_INITDIALOG:
+            SendDlgItemMessageA(dlg, IDC_DROP_ALARM_ICON, STM_SETICON,
+                                (WPARAM)LoadIconA(NULL, MAKEINTRESOURCEA(32515)) /* IDI_WARNING */, 0);
+            return TRUE;
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) {
+                DestroyWindow(dlg);
+                return TRUE;
+            }
+            break;
+        case WM_DESTROY:
+            g_drop_alarm = NULL;
+            return TRUE;
+        default:
+            break;
+    }
+    return FALSE;
+}
+
+static void on_hardware_dropped(void) {
+    g_link_dropped = true;
+    log_add_status_change("CRITICAL ALARM: Device dropped unexpectedly!");
+    play_sound(SOUND_ERROR);
+    if (g_drop_alarm == NULL) {
+        g_drop_alarm = CreateDialogParamA(g_hinst, MAKEINTRESOURCEA(IDD_DROP_ALARM), g_hwnd, drop_alarm_dlg_proc, 0);
+    }
+    if (g_drop_alarm != NULL) {
+        ShowWindow(g_drop_alarm, SW_SHOW);
+        SetForegroundWindow(g_drop_alarm);
+    }
+}
+
+static void on_hardware_recovered(void) {
+    g_link_dropped = false;
+    log_add_status_change("RECONNECT SUCCESS: Hardware re-established");
+    if (g_drop_alarm != NULL) {
+        DestroyWindow(g_drop_alarm);
+    }
+}
+
 static void conn_on_connected_changed(bool connected, void *ctx) {
     (void)ctx;
-    SetDlgItemTextA(g_hwnd, IDC_CONN_STATUS_LBL, connected ? "Connected" : "Disconnected");
+    if (!connected && g_was_connected && !g_expected_disconnect) {
+        on_hardware_dropped();
+    } else if (connected && g_link_dropped) {
+        on_hardware_recovered();
+    } else if (!connected && g_expected_disconnect) {
+        g_link_dropped = false; /* a deliberate disconnect ends any pending alarm */
+    }
+    g_expected_disconnect = false;
+    g_was_connected = connected;
+    SetDlgItemTextA(g_hwnd, IDC_CONN_STATUS_LBL, connected ? "Connected" : g_link_dropped ? "Link Dropped" : "Disconnected");
     EnableWindow(GetDlgItem(g_hwnd, IDC_CONNECT_BTN), TRUE);
     SetWindowTextA(GetDlgItem(g_hwnd, IDC_CONNECT_BTN), connected ? "Disconnect" : "Connect");
     InvalidateRect(GetDlgItem(g_hwnd, IDC_CONN_STATUS_LBL), NULL, TRUE);
@@ -3037,6 +3261,7 @@ static void on_connect_clicked(void) {
     char parity;
 
     if (conn_is_connected(&g_conn)) {
+        g_expected_disconnect = true; /* the user's own Disconnect - not a drop */
         conn_disconnect(&g_conn);
         return;
     }
@@ -3305,6 +3530,8 @@ static void on_unit_kill_reset(int idx) {
 
 /* ---- channel card UI ---- */
 
+static int channel_mode_id(int idx)       { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_MODE_OFFSET; }
+static int channel_set_id(int idx)        { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_SET_OFFSET; }
 static int channel_on_id(int idx)         { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_ON_OFFSET; }
 static int channel_off_id(int idx)        { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_OFF_OFFSET; }
 static int channel_select_id(int idx)     { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_SELECT_OFFSET; }
@@ -3316,6 +3543,333 @@ static int channel_lbl_low_id(int idx)    { return IDC_CH_BASE + idx * IDC_CH_ST
 static int channel_lbl_off_id(int idx)    { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_LBL_OFF_OFFSET; }
 static int channel_uptime_id(int idx)     { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_UPTIME_OFFSET; }
 static int channel_freq_lbl_id(int idx)   { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_FREQ_OFFSET; }
+static int channel_band_id(int idx, int band) { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_BAND_FL_OFFSET + band; }
+
+/* Points a card's mode dropdown back at what the channel is (or is about
+ * to be) running - after Reset to Default/Load Config change it, or when
+ * a Set is cancelled/refused and the uncommitted pick has to be undone. */
+static void ui_sync_mode_combo(int idx) {
+    SendDlgItemMessageA(g_hwnd, channel_mode_id(idx), CB_SETCURSEL, (WPARAM)channel_effective_mode(idx), 0);
+}
+
+/* ---- ECM band buttons ----
+ * Keeps one card's FL/UL/DL buttons, frequency text and level gauge in
+ * step with its effective band: the buttons work only while the link is
+ * up, the unit isn't tripped, it's ON and runs a PRN mode (ECM's rule -
+ * never CW); the selected one is drawn filled. On UL/DL the gauge is
+ * locked (ECM fixes those at High). The frequency text shows the band's
+ * own range. Called every poll tick, so it only touches a control when
+ * something it shows actually changed. */
+static int g_band_ui_shown[MAX_CHANNELS]; /* band last drawn, +1 (0 = never) */
+
+static void ui_set_freq_label(int idx, int band) {
+    char text[24];
+    int freq = channel_band_freq_mhz(idx, band);
+    int half_bw = channel_band_bandwidth_mhz(idx, band) / 2;
+    wsprintfA(text, "%d-%d MHz", freq - half_bw, freq + half_bw);
+    SetDlgItemTextA(g_hwnd, channel_freq_lbl_id(idx), text);
+    InvalidateRect(GetDlgItem(g_hwnd, channel_freq_lbl_id(idx)), NULL, TRUE);
+}
+
+static void ui_refresh_band_controls(int idx) {
+    bool connected = conn_is_connected(&g_conn);
+    uint8_t band = channel_effective_band(idx);
+    HWND gauge = GetDlgItem(g_hwnd, channel_track_id(idx));
+    bool gauge_on = connected && band == BAND_FULL;
+    bool redraw = g_band_ui_shown[idx] != band + 1;
+
+    if (gauge != NULL && (IsWindowEnabled(gauge) != 0) != gauge_on) {
+        EnableWindow(gauge, gauge_on);
+        InvalidateRect(gauge, NULL, FALSE);
+    }
+    if (!channel_has_split_bands(idx)) {
+        return;
+    }
+    if (redraw) {
+        g_band_ui_shown[idx] = band + 1;
+        ui_set_freq_label(idx, band);
+    }
+    {
+        bool usable = connected && !g_kill_switch_tripped[idx] && channel_effective_output_on(idx) &&
+                      channel_effective_mode(idx) != PROTO_MODE_SINGLE;
+        int b;
+        for (b = BAND_FULL; b <= BAND_DL; b++) {
+            HWND btn = GetDlgItem(g_hwnd, channel_band_id(idx, b));
+            if (btn == NULL) {
+                continue;
+            }
+            if ((IsWindowEnabled(btn) != 0) != usable) {
+                EnableWindow(btn, usable);
+                InvalidateRect(btn, NULL, FALSE);
+            } else if (redraw) {
+                InvalidateRect(btn, NULL, FALSE);
+            }
+        }
+    }
+}
+
+/* ---- ECM's TX LINK strip ----
+ * The last TX_HISTORY_LEN frames handed to Transit.dll, oldest first, as
+ * a step line: high + green dot = SendCommandToSDR accepted it, low +
+ * red dot = it returned ECM's -1/-2/-3. It only says whether the DLL
+ * took the frame - there's still no reply from the rack itself. A unit's
+ * result is logged when it CHANGES (not on every send), in ECM's words. */
+#define TX_HISTORY_LEN 40
+static struct { long code; int unit; } g_tx_history[TX_HISTORY_LEN];
+static int g_tx_count;            /* entries filled, up to TX_HISTORY_LEN */
+static int g_tx_next;             /* ring write position */
+static long g_tx_last_code[MAX_CHANNELS];
+static bool g_tx_seen[MAX_CHANNELS];
+
+static const char *describe_send_result(long code) {
+    switch (code) {
+        case -1: return "Command Failed: Hardware Disconnected or Write Error (-1)";
+        case -2: return "Command Failed: Parsing Error / Invalid Hex Token (-2)";
+        case -3: return "Command Rejected: Invalid Command String / Channel-Frequency Mismatch (-3)";
+        default: return code < 0 ? "Command Failed: unknown error" : "Command accepted";
+    }
+}
+
+static void tx_on_result(int index, long code) {
+    bool ok = code >= 0;
+    char line[128];
+    g_tx_history[g_tx_next].code = code;
+    g_tx_history[g_tx_next].unit = index + 1;
+    g_tx_next = (g_tx_next + 1) % TX_HISTORY_LEN;
+    if (g_tx_count < TX_HISTORY_LEN) {
+        g_tx_count++;
+    }
+    if (!ok && (!g_tx_seen[index] || g_tx_last_code[index] != code)) {
+        if (code >= -3) {
+            wsprintfA(line, "Unit %d: %s", index + 1, describe_send_result(code));
+        } else {
+            wsprintfA(line, "Unit %d: Command Failed: unknown error (%ld)", index + 1, code);
+        }
+        log_add_status_change(line);
+        play_sound(SOUND_ERROR);
+    } else if (ok && g_tx_seen[index] && g_tx_last_code[index] < 0) {
+        wsprintfA(line, "Unit %d: commands accepted again", index + 1);
+        log_add_status_change(line);
+    }
+    g_tx_seen[index] = true;
+    g_tx_last_code[index] = code;
+    InvalidateRect(GetDlgItem(g_hwnd, IDC_TX_LINK_GRAPH), NULL, FALSE);
+}
+
+static void draw_tx_link(const DRAWITEMSTRUCT *dis) {
+    static const char caption[] = "TX LINK (GREEN: ACK | RED: ERR / -1)";
+    int w = dis->rcItem.right - dis->rcItem.left;
+    int h = dis->rcItem.bottom - dis->rcItem.top;
+    HDC mem = CreateCompatibleDC(dis->hDC);
+    HBITMAP bmp = CreateCompatibleBitmap(dis->hDC, w, h);
+    HBITMAP old_bmp = (HBITMAP)SelectObject(mem, bmp);
+    HFONT old_font = (HFONT)SelectObject(mem, g_small_font);
+    HPEN border = CreatePen(PS_SOLID, 1, COLOR_APP_PANEL_BORDER);
+    HPEN dashed = CreatePen(PS_DOT, 1, COLOR_APP_PANEL_BORDER);
+    HPEN line_pen = CreatePen(PS_SOLID, 1, COLOR_APP_MUTED);
+    HBRUSH ok_brush = CreateSolidBrush(COLOR_APP_CONNECTED);
+    HBRUSH err_brush = CreateSolidBrush(COLOR_APP_DISCONNECTED);
+    HPEN old_pen;
+    HBRUSH old_brush;
+    RECT r;
+    int left = 8, right = w - 9, high_y = 22, low_y = h - 8;
+    int i, prev_x = 0, prev_y = 0;
+
+    r.left = 0; r.top = 0; r.right = w; r.bottom = h;
+    FillRect(mem, &r, g_brush_panel);
+    old_pen = (HPEN)SelectObject(mem, border);
+    old_brush = (HBRUSH)SelectObject(mem, g_brush_field);
+    RoundRect(mem, 0, 0, w, h, 10, 10);
+
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, COLOR_APP_MUTED);
+    r.left = 8; r.top = 4; r.right = w - 8; r.bottom = 18;
+    DrawTextA(mem, caption, -1, &r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+
+    SelectObject(mem, dashed);
+    MoveToEx(mem, left, low_y, NULL);
+    LineTo(mem, right, low_y);
+
+    /* Newest on the right edge, one slot per send, like ECM's deque(maxlen=40). */
+    SelectObject(mem, line_pen);
+    for (i = 0; i < g_tx_count; i++) {
+        int slot = (g_tx_next - g_tx_count + i + TX_HISTORY_LEN) % TX_HISTORY_LEN;
+        int x = right - (g_tx_count - 1 - i) * (right - left) / (TX_HISTORY_LEN - 1);
+        int y = g_tx_history[slot].code >= 0 ? high_y : low_y;
+        if (i > 0) {
+            MoveToEx(mem, prev_x, prev_y, NULL);
+            LineTo(mem, x, prev_y);
+            LineTo(mem, x, y);
+        }
+        prev_x = x;
+        prev_y = y;
+    }
+    SelectObject(mem, GetStockObject(NULL_PEN));
+    for (i = 0; i < g_tx_count; i++) {
+        int slot = (g_tx_next - g_tx_count + i + TX_HISTORY_LEN) % TX_HISTORY_LEN;
+        int x = right - (g_tx_count - 1 - i) * (right - left) / (TX_HISTORY_LEN - 1);
+        bool ok = g_tx_history[slot].code >= 0;
+        int y = ok ? high_y : low_y;
+        SelectObject(mem, ok ? ok_brush : err_brush);
+        Ellipse(mem, x - 3, y - 3, x + 4, y + 4);
+    }
+
+    BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_brush);
+    SelectObject(mem, old_pen);
+    SelectObject(mem, old_font);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteObject(border);
+    DeleteObject(dashed);
+    DeleteObject(line_pen);
+    DeleteObject(ok_brush);
+    DeleteObject(err_brush);
+    DeleteDC(mem);
+}
+
+/* A band button click (the button is only clickable when the switch is
+ * allowed - see ui_refresh_band_controls()). The applied result is
+ * logged when the send settles ("Band -> Uplink (725 MHz)"). */
+static void on_band_clicked(int idx, int band) {
+    if (g_kill_switch_tripped[idx]) {
+        return;
+    }
+    if (channel_set_band(idx, (uint8_t)band)) {
+        ui_refresh_band_controls(idx);
+        play_sound(band == BAND_FULL ? SOUND_NORMAL : SOUND_HIGH);
+    }
+}
+
+/* ---- ECM's mode password (PRN Mode 2/3 and CW) ----
+ * Checked by Transit.dll itself, never anything this app stores: the
+ * current builds export ValidateDllPassword(const char *) -> 1 if right
+ * (decoded from ECM's 2026-12-01 build - it hashes the text and compares,
+ * and does NOT need the rack connected); the older 2026-09 build only had
+ * GetDllPassword() (returns the password to compare locally). Asked on
+ * every protected apply, like ECM - a wrong password keeps the prompt
+ * open and logs ECM's SECURITY ALERT line. */
+static struct {
+    uint8_t mode;
+    const char *target; /* "Unit 3" / "4 selected units" - for the prompt and log */
+} g_mode_pw_req;
+
+static bool mode_password_is_valid(const char *password) {
+    if (g_conn.dll.validate_dll_password != NULL) {
+        /* Only the low byte: the DLL returns a C++ bool. */
+        return (g_conn.dll.validate_dll_password(password) & 0xFF) != 0;
+    }
+    if (g_conn.dll.get_dll_password != NULL) {
+        const char *real = g_conn.dll.get_dll_password();
+        return real != NULL && real[0] != '\0' && lstrcmpA(password, real) == 0;
+    }
+    return false;
+}
+
+static INT_PTR CALLBACK mode_password_dlg_proc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_INITDIALOG: {
+            char prompt[128];
+            (void)lParam;
+            wsprintfA(prompt, "Enter the password to apply %s to %s:",
+                      proto_mode_label(g_mode_pw_req.mode), g_mode_pw_req.target);
+            SetDlgItemTextA(dlg, IDC_MODE_PW_PROMPT, prompt);
+            SendDlgItemMessageA(dlg, IDC_MODE_PW_EDIT, EM_LIMITTEXT, 63, 0);
+            /* Bring the prompt forward with the caret in the password box
+             * explicitly - when it opens right after a file picker closes
+             * (Load Config), nothing else is guaranteed to have focus. */
+            SetForegroundWindow(dlg);
+            SetFocus(GetDlgItem(dlg, IDC_MODE_PW_EDIT));
+            return FALSE; /* focus set above */
+        }
+        case WM_CTLCOLORSTATIC:
+            if ((HWND)lParam == GetDlgItem(dlg, IDC_MODE_PW_ERROR)) {
+                SetTextColor((HDC)wParam, RGB(200, 0, 0));
+                SetBkMode((HDC)wParam, TRANSPARENT);
+                return (INT_PTR)GetSysColorBrush(COLOR_3DFACE);
+            }
+            break;
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDOK) {
+                char password[64];
+                char alert[128];
+                bool ok;
+                GetDlgItemTextA(dlg, IDC_MODE_PW_EDIT, password, sizeof(password));
+                ok = mode_password_is_valid(password);
+                SecureZeroMemory(password, sizeof(password));
+                if (ok) {
+                    EndDialog(dlg, IDOK);
+                    return TRUE;
+                }
+                wsprintfA(alert, "SECURITY ALERT: Access Denied - wrong password for %s %s",
+                          g_mode_pw_req.target, proto_mode_label(g_mode_pw_req.mode));
+                log_add_status_change(alert);
+                play_sound(SOUND_ERROR);
+                SetDlgItemTextA(dlg, IDC_MODE_PW_ERROR, "Wrong password - try again.");
+                SetDlgItemTextA(dlg, IDC_MODE_PW_EDIT, "");
+                SetFocus(GetDlgItem(dlg, IDC_MODE_PW_EDIT));
+                return TRUE;
+            }
+            if (LOWORD(wParam) == IDCANCEL) {
+                EndDialog(dlg, IDCANCEL);
+                return TRUE;
+            }
+            break;
+        default:
+            break;
+    }
+    return FALSE;
+}
+
+/* true = the right password was entered for `mode` (callers only ask for
+ * proto_mode_needs_password() modes). Logs the outcome either way. */
+static bool request_mode_password(HWND hwnd, uint8_t mode, const char *target) {
+    char line[128];
+    if (!transit_dll_is_loaded(&g_conn.dll) ||
+        (g_conn.dll.validate_dll_password == NULL && g_conn.dll.get_dll_password == NULL)) {
+        wsprintfA(line, "%s needs Transit.dll's password check - this Transit.dll doesn't have one.",
+                  proto_mode_label(mode));
+        ui_show_warning(line);
+        return false;
+    }
+    g_mode_pw_req.mode = mode;
+    g_mode_pw_req.target = target;
+    if (DialogBoxParamA(GetModuleHandle(NULL), MAKEINTRESOURCE(IDD_MODE_PASSWORD), hwnd,
+                        mode_password_dlg_proc, 0) != IDOK) {
+        wsprintfA(line, "%s: %s not applied (no authorization)", target, proto_mode_label(mode));
+        log_add_status_change(line);
+        play_sound(SOUND_ERROR);
+        return false;
+    }
+    wsprintfA(line, "%s: %s authorized", target, proto_mode_label(mode));
+    log_add_status_change(line);
+    return true;
+}
+
+/* A card's Set button: applies the dropdown's pick. Nothing is sent for
+ * the mode the channel is already on; a tripped channel can't be re-armed
+ * from here (same rule as ON); PRN Mode 2/3 and CW need the password. */
+static void on_channel_set_mode_clicked(HWND hwnd, int idx) {
+    int sel = (int)SendDlgItemMessageA(hwnd, channel_mode_id(idx), CB_GETCURSEL, 0, 0);
+    char target[16];
+    if (sel < 0 || sel >= PROTO_MODE_COUNT || g_kill_switch_tripped[idx]) {
+        ui_sync_mode_combo(idx);
+        if (g_kill_switch_tripped[idx]) {
+            play_sound(SOUND_ERROR);
+        }
+        return;
+    }
+    if ((uint8_t)sel == channel_effective_mode(idx)) {
+        return;
+    }
+    wsprintfA(target, "Unit %d", idx + 1);
+    if (proto_mode_needs_password((uint8_t)sel) && !request_mode_password(hwnd, (uint8_t)sel, target)) {
+        ui_sync_mode_combo(idx);
+        return;
+    }
+    channel_set_mode(idx, (uint8_t)sel);
+    play_sound(SOUND_NORMAL);
+}
 
 
 /* Invalidates a card's background panel AND every one of its own
@@ -3334,7 +3888,22 @@ static void ui_invalidate_card(int index) {
     InvalidateRect(GetDlgItem(g_hwnd, channel_select_id(index)), NULL, FALSE);
     InvalidateRect(g_card_icon[index], NULL, FALSE);
     InvalidateRect(g_card_header[index], NULL, FALSE);
-    InvalidateRect(g_card_mode_lbl[index], NULL, FALSE);
+    {
+        int oi;
+        InvalidateRect(GetDlgItem(g_hwnd, channel_mode_id(index)), NULL, FALSE);
+        for (oi = 0; oi < 5; oi++) {
+            if (g_card_combo_overlays[index][oi]) {
+                InvalidateRect(g_card_combo_overlays[index][oi], NULL, FALSE);
+            }
+        }
+        InvalidateRect(GetDlgItem(g_hwnd, channel_set_id(index)), NULL, FALSE);
+        if (channel_has_split_bands(index)) {
+            int b;
+            for (b = BAND_FULL; b <= BAND_DL; b++) {
+                InvalidateRect(GetDlgItem(g_hwnd, channel_band_id(index, b)), NULL, FALSE);
+            }
+        }
+    }
     InvalidateRect(GetDlgItem(g_hwnd, channel_on_id(index)), NULL, FALSE);
     InvalidateRect(GetDlgItem(g_hwnd, channel_off_id(index)), NULL, FALSE);
     InvalidateRect(GetDlgItem(g_hwnd, channel_status_id(index)), NULL, FALSE);
@@ -3344,6 +3913,9 @@ static void ui_invalidate_card(int index) {
     InvalidateRect(GetDlgItem(g_hwnd, channel_lbl_low_id(index)), NULL, FALSE);
     InvalidateRect(GetDlgItem(g_hwnd, channel_lbl_off_id(index)), NULL, FALSE);
     InvalidateRect(GetDlgItem(g_hwnd, channel_uptime_id(index)), NULL, FALSE);
+    /* Was missing from this list, so selecting a card (Card Click/Select
+     * All) repainted the panel over the frequency range and left it blank. */
+    InvalidateRect(GetDlgItem(g_hwnd, channel_freq_lbl_id(index)), NULL, FALSE);
 }
 
 /* Every control that can actually command a channel (ON, OFF, the level
@@ -3378,7 +3950,7 @@ static const int BULK_ALWAYS_BTN_IDS[] = {
  * EnableWindow+ODS_DISABLED dimming every other button in this app
  * already gets while disconnected, just gated on selection too. */
 static const int BULK_TARGET_BTN_IDS[] = {
-    IDC_BULK_ON_BTN, IDC_BULK_OFF_BTN,
+    IDC_BULK_SET_BTN, IDC_BULK_ON_BTN, IDC_BULK_OFF_BTN,
     IDC_BULK_HIGH_BTN, IDC_BULK_MEDIUM_BTN, IDC_BULK_LOW_BTN, IDC_BULK_LEVEL_OFF_BTN
 };
 #define BULK_TARGET_BTN_COUNT (sizeof(BULK_TARGET_BTN_IDS) / sizeof(BULK_TARGET_BTN_IDS[0]))
@@ -3434,7 +4006,14 @@ static void set_channel_controls_enabled(bool enabled) {
         HWND on_btn = GetDlgItem(g_hwnd, channel_on_id(i));
         HWND off_btn = GetDlgItem(g_hwnd, channel_off_id(i));
         HWND gauge = GetDlgItem(g_hwnd, channel_track_id(i));
+        HWND set_btn = GetDlgItem(g_hwnd, channel_set_id(i));
 
+        /* The mode dropdown itself stays enabled: picking a mode is
+         * local until Set is clicked, and a disabled native COMBOBOX
+         * drops out of the dark theme (white/gray system look). Set is
+         * custom-painted, so it can follow the link like ON/OFF. */
+        EnableWindow(set_btn, enabled);
+        InvalidateRect(set_btn, NULL, FALSE);
         EnableWindow(on_btn, enabled);
         EnableWindow(off_btn, enabled);
         EnableWindow(gauge, enabled);
@@ -3564,6 +4143,7 @@ static void bulk_select_row(int row) {
 
 static void bulk_turn_output_on(void) {
     int i;
+    play_sound(SOUND_NORMAL);
     for (i = 0; i < MAX_CHANNELS; i++) {
         if (g_channel_selected[i] && !g_kill_switch_tripped[i]) {
             channel_turn_output_on(i);
@@ -3573,6 +4153,7 @@ static void bulk_turn_output_on(void) {
 
 static void bulk_turn_output_off(void) {
     int i;
+    play_sound(SOUND_NORMAL);
     for (i = 0; i < MAX_CHANNELS; i++) {
         if (g_channel_selected[i]) {
             channel_turn_output_off(i);
@@ -3643,7 +4224,9 @@ static void on_reset_to_default_clicked(void) {
     int i;
     int skipped = 0;
     for (i = 0; i < MAX_CHANNELS; i++) {
+        channel_set_band(i, BAND_FULL); /* no-op (nothing sent) if already FL */
         channel_set_mode(i, PROTO_MODE_WHITE_NOISE);
+        ui_sync_mode_combo(i);
         if (!g_kill_switch_tripped[i]) {
             channel_turn_output_on(i);
         } else {
@@ -3656,11 +4239,12 @@ static void on_reset_to_default_clicked(void) {
          * time instead of finding out the hard way (see Global
          * Activate's own comment on the same class of bug). */
         char msg[128];
-        wsprintfA(msg, "Reset to Default: every channel set to Pseudo Random Noise, ON (%d skipped - kill switch tripped)", skipped);
+        wsprintfA(msg, "Reset to Default: every channel set to PRN Mode 1, Full band, ON (%d skipped - kill switch tripped)", skipped);
         log_add_status_change(msg);
     } else {
-        log_add_status_change("Reset to Default: every channel set to Pseudo Random Noise, ON");
+        log_add_status_change("Reset to Default: every channel set to PRN Mode 1, Full band, ON");
     }
+    play_sound(SOUND_HIGH);
 }
 
 /* WM_CLOSE's "Turn Off and Close" choice (the 1st/default button on
@@ -3674,8 +4258,21 @@ static void on_reset_to_default_clicked(void) {
  * an ON action. Launch auto-connect and the Reset to Default button
  * still power everything on with Pseudo Random Noise, unchanged - only
  * app close's own behavior reversed. */
+/* Closing the app ends every session still running - recorded into the
+ * Uptime History like any other OFF, before the close turns anything off. */
+static void end_running_sessions(void) {
+    int ci;
+    for (ci = 0; ci < MAX_CHANNELS; ci++) {
+        if (g_channel_on_prev[ci]) {
+            record_session(ci, (GetTickCount64() - g_channel_on_since_ms[ci]) / 1000);
+            g_channel_on_prev[ci] = false;
+        }
+    }
+}
+
 static void on_app_close_shutdown(void) {
     int i;
+    end_running_sessions();
     save_last_state_to_ini();
     for (i = 0; i < MAX_CHANNELS; i++) {
         channel_turn_output_off(i);
@@ -3690,13 +4287,28 @@ static void on_app_close_shutdown(void) {
  * transmitting keeps transmitting after the app exits, same as this
  * app's original pre-revision close behavior. */
 static void on_close_keep_running(void) {
+    end_running_sessions();
     save_last_state_to_ini();
     log_add_status_change("App closing: last state saved, channels left running");
 }
 
-/* Command Panel's Save Config - writes every channel's Output/Level (not
- * Mode - every channel is Pseudo Random Noise only, nothing to save
- * there) to a user-chosen .ini file via the same GetSaveFileNameA/
+/* Band as Save/Load Config and the last-state record store it - the same
+ * three words for every unit, whatever its buttons say (Unit 7: T1/T2). */
+static const char *const BAND_STORE_NAMES[3] = { "FL", "UL", "DL" };
+
+static int band_from_store_name(const char *name) {
+    int b;
+    for (b = BAND_FULL; b <= BAND_DL; b++) {
+        if (lstrcmpiA(name, BAND_STORE_NAMES[b]) == 0) {
+            return b;
+        }
+    }
+    return -1;
+}
+
+/* Command Panel's Save Config - writes every channel's Output/Level/Mode
+ * (Mode = the ECM mode index, 0-3, the one the channel is on or about
+ * to be on) to a user-chosen .ini file via the same GetSaveFileNameA/
  * commdlg.h pattern browse_and_set_logo() already uses for its own file
  * picker. Saves last_level (the resume level, never LEVEL_OFF - see
  * ChannelState's own comment), not the possibly-OFF ch->level, so a
@@ -3731,6 +4343,9 @@ static void on_save_config_clicked(HWND hwnd) {
         WritePrivateProfileStringA(section, "Output", buf, path);
         wsprintfA(buf, "%d", ch->last_level);
         WritePrivateProfileStringA(section, "Level", buf, path);
+        wsprintfA(buf, "%d", channel_effective_mode(i));
+        WritePrivateProfileStringA(section, "Mode", buf, path);
+        WritePrivateProfileStringA(section, "Band", BAND_STORE_NAMES[channel_effective_band(i)], path);
     }
     log_add_status_change("Save Config: current channel state written to file");
 }
@@ -3742,9 +4357,9 @@ static void on_save_config_clicked(HWND hwnd) {
  * channels.c) for a channel that was saved on, channel_turn_output_off()
  * for one saved off. Same kill-switch-skip convention every other rack-
  * wide action in this app uses - OFF always applies even tripped, ON
- * skips a tripped channel. Mode is never touched - it's fixed to
- * Pseudo Random Noise for every channel regardless of what a file (even
- * an old one saved before that became true) says. */
+ * skips a tripped channel. Saved modes are applied too (one password
+ * prompt for any PRN Mode 2/3/CW in the file); a file with no Mode keys
+ * (saved before modes came back) leaves every unit's mode alone. */
 static void on_load_config_clicked(HWND hwnd) {
     char path[MAX_PATH];
     OPENFILENAMEA ofn;
@@ -3763,6 +4378,52 @@ static void on_load_config_clicked(HWND hwnd) {
 
     if (!GetOpenFileNameA(&ofn)) {
         return; /* cancelled */
+    }
+
+    /* Saved modes first (files from before modes were saved have no
+     * Mode key - those units keep whatever they run now). One password
+     * prompt covers every protected mode in the file, like Bulk Set;
+     * without it those units keep their current mode and the rest of
+     * the file still applies. */
+    {
+        int wanted[MAX_CHANNELS];
+        int protected_count = 0;
+        bool authorized = true;
+        for (i = 0; i < MAX_CHANNELS; i++) {
+            char section[16];
+            wsprintfA(section, "Unit%d", i + 1);
+            wanted[i] = GetPrivateProfileIntA(section, "Mode", -1, path);
+            if (wanted[i] < 0 || wanted[i] >= PROTO_MODE_COUNT || g_kill_switch_tripped[i] ||
+                (uint8_t)wanted[i] == channel_effective_mode(i)) {
+                wanted[i] = -1;
+            } else if (proto_mode_needs_password((uint8_t)wanted[i])) {
+                protected_count++;
+            }
+        }
+        if (protected_count > 0) {
+            char target[40];
+            uint8_t first_protected = PROTO_MODE_SINGLE;
+            for (i = 0; i < MAX_CHANNELS; i++) {
+                if (wanted[i] >= 0 && proto_mode_needs_password((uint8_t)wanted[i])) {
+                    first_protected = (uint8_t)wanted[i];
+                    break;
+                }
+            }
+            wsprintfA(target, "%d unit%s from the config", protected_count, protected_count == 1 ? "" : "s");
+            authorized = request_mode_password(hwnd, first_protected, target);
+        }
+        for (i = 0; i < MAX_CHANNELS; i++) {
+            if (wanted[i] >= 0 && (authorized || !proto_mode_needs_password((uint8_t)wanted[i]))) {
+                channel_set_mode(i, (uint8_t)wanted[i]);
+            }
+            ui_sync_mode_combo(i);
+        }
+        if (protected_count > 0 && !authorized) {
+            char msg[112];
+            wsprintfA(msg, "Load Config: %d unit%s kept their current mode (no authorization)",
+                      protected_count, protected_count == 1 ? "" : "s");
+            log_add_status_change(msg);
+        }
     }
 
     for (i = 0; i < MAX_CHANNELS; i++) {
@@ -3787,6 +4448,23 @@ static void on_load_config_clicked(HWND hwnd) {
             channel_turn_output_off(i);
         }
     }
+
+    /* Bands last: UL/DL need the unit ON and on a PRN mode, which the
+     * two passes above have just queued. A file with no Band keys (saved
+     * before bands existed) leaves every unit's band alone. */
+    for (i = 0; i < MAX_CHANNELS; i++) {
+        char section[16];
+        char name[8];
+        int band;
+        wsprintfA(section, "Unit%d", i + 1);
+        GetPrivateProfileStringA(section, "Band", "", name, sizeof(name), path);
+        band = band_from_store_name(name);
+        if (band >= 0 && !g_kill_switch_tripped[i] && channel_has_split_bands(i)) {
+            channel_set_band(i, (uint8_t)band); /* refused (nothing sent) if the unit is OFF or on CW */
+        }
+        ui_refresh_band_controls(i);
+    }
+
     if (skipped > 0) {
         /* 128, not a guess - see Reset to Default's own comment on this
          * exact class of bug (wsprintfA doesn't bounds-check). */
@@ -3798,17 +4476,68 @@ static void on_load_config_clicked(HWND hwnd) {
     }
 }
 
+/* Bulk Actions' mode Set (ECM's batch modulation apply): every selected,
+ * untripped unit not already on `mode`. One password prompt for the
+ * whole batch for PRN Mode 2/3 and CW. */
+static void bulk_apply_mode(HWND hwnd, uint8_t mode) {
+    int i;
+    int count = 0;
+    int skipped = 0;
+    char line[112];
+    for (i = 0; i < MAX_CHANNELS; i++) {
+        if (!g_channel_selected[i]) continue;
+        if (g_kill_switch_tripped[i]) {
+            skipped++;
+        } else if (channel_effective_mode(i) != mode) {
+            count++;
+        }
+    }
+    if (count == 0) {
+        wsprintfA(line, "Bulk Set: selected units are already on %s", proto_mode_label(mode));
+        log_add_status_change(line);
+        return;
+    }
+    wsprintfA(line, "%d selected unit%s", count, count == 1 ? "" : "s");
+    if (proto_mode_needs_password(mode) && !request_mode_password(hwnd, mode, line)) {
+        return;
+    }
+    for (i = 0; i < MAX_CHANNELS; i++) {
+        if (g_channel_selected[i] && !g_kill_switch_tripped[i] && channel_effective_mode(i) != mode) {
+            channel_set_mode(i, mode);
+            ui_sync_mode_combo(i);
+        }
+    }
+    if (skipped > 0) {
+        wsprintfA(line, "Bulk Set: %s to %d unit%s (%d skipped - kill switch tripped)",
+                  proto_mode_label(mode), count, count == 1 ? "" : "s", skipped);
+    } else {
+        wsprintfA(line, "Bulk Set: %s to %d unit%s", proto_mode_label(mode), count, count == 1 ? "" : "s");
+    }
+    log_add_status_change(line);
+    play_sound(SOUND_NORMAL);
+}
+
 static void bulk_apply_level(int level) {
     int i;
+    int band_locked = 0;
+    play_sound(level == LEVEL_HIGH ? SOUND_HIGH : SOUND_NORMAL);
     for (i = 0; i < MAX_CHANNELS; i++) {
         if (!g_channel_selected[i]) continue;
         if (level == LEVEL_OFF) {
             channel_turn_output_off(i);
+        } else if (channel_effective_band(i) != BAND_FULL) {
+            band_locked++; /* UL/DL stay at High (ECM locks their level) */
         } else if (channels_get(i)->output_on && !g_kill_switch_tripped[i]) {
             channel_set_level(i, level);
         }
     }
+    if (band_locked > 0) {
+        char msg[96];
+        wsprintfA(msg, "Bulk level: %d unit%s on UL/DL left at High", band_locked, band_locked == 1 ? "" : "s");
+        log_add_status_change(msg);
+    }
 }
+
 
 /* Maps a control ID back to its channel index, for any control that
  * belongs to a channel card. Returns false for IDs outside that range. */
@@ -3877,7 +4606,11 @@ static void ch_gauge_apply_click(HWND hwnd, int y) {
     /* Off is always allowed even kill-switch-tripped - same reasoning
      * as the ON/OFF buttons and mode Set. */
     if (level == LEVEL_OFF || !g_kill_switch_tripped[idx]) {
+        bool changed = level != channel_effective_level(idx);
         channel_set_level(idx, level);
+        if (changed) { /* not on every mouse-move of a drag */
+            play_sound(level == LEVEL_HIGH ? SOUND_HIGH : SOUND_NORMAL);
+        }
     }
 }
 
@@ -4080,15 +4813,24 @@ static void add_channel_card(HWND hwnd, int index) {
     g_card_icon[index] = add_header_icon(hwnd, x + 8, y + 6, ICON_WAVE);
     wsprintfA(header, "Unit %d", index + 1);
     g_card_header[index] = add_header(hwnd, header, x + 26, y + 6, 58, 16);
-    /* Fixed mode indicator - every channel is Pseudo Random Noise only
-     * now (direct decision, removing the per-channel Mode combo/Set
-     * button entirely, see the revision that removed them). Moved into
-     * the combo's old slot (x+8,y+24) instead of the cramped truncated
-     * spot next to the header it used to occupy while hidden - no
-     * longer needs SS_ENDELLIPSIS/hiding since there's nothing below it
-     * to be redundant with anymore. */
-    g_card_mode_lbl[index] = add_ctrl(hwnd, "STATIC", proto_mode_name(PROTO_MODE_WHITE_NOISE),
-                                        SS_LEFT | SS_NOPREFIX, x + 8, y + 24, 134, 16, 0);
+    /* Mode dropdown + Set - ECM Management System's four modes under
+     * its own names (PRN Mode 1/2/3, CW). Picking a mode is local until
+     * Set is clicked (this app's original pattern, see the README); PRN
+     * Mode 2/3 and CW then ask for Transit.dll's password first, like
+     * ECM (request_mode_password()). Same slot and sizes the dropdown
+     * had before it was removed for a PRN-only build. */
+    {
+        HWND mode_combo = add_ctrl(hwnd, "COMBOBOX", NULL, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP,
+                                    x + 8, y + 24, 98, 100, channel_mode_id(index));
+        int mi;
+        for (mi = 0; mi < PROTO_MODE_COUNT; mi++) {
+            SendMessageA(mode_combo, CB_ADDSTRING, 0, (LPARAM)proto_mode_label((uint8_t)mi));
+        }
+        SendMessageA(mode_combo, CB_SETCURSEL, PROTO_MODE_WHITE_NOISE, 0);
+        make_combo_readonly_ex(mode_combo, g_card_combo_overlays[index]);
+        add_ctrl(hwnd, "BUTTON", "Set", BS_OWNERDRAW | WS_TABSTOP,
+                 x + 110, y + 24, 32, 21, channel_set_id(index));
+    }
 
     add_ctrl(hwnd, "BUTTON", "ON", BS_OWNERDRAW | WS_TABSTOP,
              x + 8, y + 47, 60, 21, channel_on_id(index));
@@ -4148,6 +4890,17 @@ static void add_channel_card(HWND hwnd, int index) {
      * padding - direct complaint that the right side of the card sat
      * mostly empty next to the gauge. Labels shifted right to follow. */
     add_channel_gauge(hwnd, x + 148, y + 24, 40, 72, channel_track_id(index));
+
+    /* ECM's band buttons, stacked down the card's right edge under the
+     * selection checkbox (free space beside the tick labels) - only on
+     * the six units ECM has UL/DL for. */
+    if (channel_has_split_bands(index)) {
+        int b;
+        for (b = BAND_FULL; b <= BAND_DL; b++) {
+            add_ctrl(hwnd, "BUTTON", channel_band_label(index, b), BS_OWNERDRAW | WS_TABSTOP,
+                     x + 242, y + 28 + b * 22, 24, 18, channel_band_id(index, b));
+        }
+    }
 
     add_ctrl(hwnd, "STATIC", "High",   SS_LEFT | SS_NOPREFIX, x + 194, y + 24, 44, 14, channel_lbl_high_id(index));
     add_ctrl(hwnd, "STATIC", "Mid",    SS_LEFT | SS_NOPREFIX, x + 194, y + 42, 44, 14, channel_lbl_medium_id(index));
@@ -4256,6 +5009,7 @@ static void ui_refresh_channel(int index) {
 static void ui_refresh_all_channels(void) {
     int i;
     for (i = 0; i < MAX_CHANNELS; i++) {
+        ui_refresh_band_controls(i);
         ui_refresh_channel(i);
     }
 }
@@ -4471,8 +5225,9 @@ static void spectrum_draw_grid(HDC hdc, RECT rc) {
  * single selected channel; the all-16 grid has no single axis to
  * label (each of the 16 cells is its own unrelated band). */
 static void draw_spectrum_freq_axis(HDC hdc, RECT axis_rc, RECT grid_rc, int channel_index) {
-    int freq = channel_freq_mhz(channel_index);
-    int half_bw = channel_bandwidth_mhz(channel_index) / 2;
+    int band = channels_get(channel_index)->band;
+    int freq = channel_band_freq_mhz(channel_index, band);
+    int half_bw = channel_band_bandwidth_mhz(channel_index, band) / 2;
     char lo_label[16], hi_label[16];
     HFONT old_font;
 
@@ -4542,7 +5297,10 @@ static LRESULT CALLBACK spectrum_plot_subclass_proc(HWND hwnd, UINT msg, WPARAM 
             char caption[64];
             RECT axis_rc = rc;
             axis_rc.top = grid_rc.bottom;
-            if (ch->output_on) {
+            if (ch->band != BAND_FULL) {
+                wsprintfA(caption, ch->output_on ? "%s - %s" : "%s - %s - STANDBY",
+                          proto_mode_name(ch->mode), channel_band_long_name(g_spectrum_unit, ch->band));
+            } else if (ch->output_on) {
                 wsprintfA(caption, "%s", proto_mode_name(ch->mode));
             } else {
                 wsprintfA(caption, "%s - STANDBY", proto_mode_name(ch->mode));
@@ -4591,8 +5349,7 @@ static void get_ini_path(char *path /* at least MAX_PATH + 8 bytes */) {
  * on_app_close_shutdown()) - same [UnitN] Output/Level format Save
  * Config uses for a user-picked file (see on_save_config_clicked()),
  * just written automatically to the app's own .ini instead of a file
- * the user has to pick. Mode is never saved - every channel is Pseudo
- * Random Noise only now. Not read back automatically anywhere (direct
+ * the user has to pick (Mode included). Not read back automatically anywhere (direct
  * request was only to record it, not to auto-restore on next launch,
  * which still powers everything on fresh via on_reset_to_default_clicked())
  * - Load Config can be pointed at this same .ini by hand if it's ever
@@ -4611,7 +5368,472 @@ static void save_last_state_to_ini(void) {
         WritePrivateProfileStringA(section, "Output", buf, path);
         wsprintfA(buf, "%d", ch->last_level);
         WritePrivateProfileStringA(section, "Level", buf, path);
+        wsprintfA(buf, "%d", channel_effective_mode(i));
+        WritePrivateProfileStringA(section, "Mode", buf, path);
+        WritePrivateProfileStringA(section, "Band", BAND_STORE_NAMES[channel_effective_band(i)], path);
     }
+}
+
+static void save_session_history(int idx) {
+    char path[MAX_PATH + 8];
+    char section[16];
+    int r;
+    get_ini_path(path);
+    wsprintfA(section, "Unit%d", idx + 1);
+    for (r = 0; r < SESSION_HISTORY_LEN; r++) {
+        char key[12];
+        wsprintfA(key, "History%d", r + 1);
+        if (r < g_session_count[idx]) {
+            char value[40];
+            wsprintfA(value, "%lu %s", (unsigned long)g_session_history[idx][r].seconds, g_session_history[idx][r].date);
+            WritePrivateProfileStringA(section, key, value, path);
+        } else {
+            WritePrivateProfileStringA(section, key, NULL, path); /* removes the key */
+        }
+    }
+}
+
+static void record_session(int idx, ULONGLONG seconds) {
+    SYSTEMTIME st;
+    int r;
+    if (seconds < 1) {
+        return; /* a blip, not a session */
+    }
+    for (r = SESSION_HISTORY_LEN - 1; r > 0; r--) {
+        g_session_history[idx][r] = g_session_history[idx][r - 1];
+    }
+    GetLocalTime(&st);
+    g_session_history[idx][0].seconds = seconds;
+    wsprintfA(g_session_history[idx][0].date, "%02u/%02u/%04u", st.wMonth, st.wDay, st.wYear);
+    if (g_session_count[idx] < SESSION_HISTORY_LEN) {
+        g_session_count[idx]++;
+    }
+    save_session_history(idx);
+}
+
+static void load_session_history(void) {
+    char path[MAX_PATH + 8];
+    int idx;
+    get_ini_path(path);
+    for (idx = 0; idx < MAX_CHANNELS; idx++) {
+        char section[16];
+        int r;
+        wsprintfA(section, "Unit%d", idx + 1);
+        g_session_count[idx] = 0;
+        for (r = 0; r < SESSION_HISTORY_LEN; r++) {
+            char key[12];
+            char value[40];
+            char *space;
+            wsprintfA(key, "History%d", r + 1);
+            GetPrivateProfileStringA(section, key, "", value, sizeof(value), path);
+            space = strchr(value, ' ');
+            if (value[0] == '\0' || space == NULL) {
+                break;
+            }
+            *space = '\0';
+            g_session_history[idx][r].seconds = (ULONGLONG)strtoul(value, NULL, 10);
+            lstrcpynA(g_session_history[idx][r].date, space + 1, (int)sizeof(g_session_history[idx][r].date));
+            g_session_count[idx]++;
+        }
+    }
+}
+
+static LRESULT CALLBACK uptime_view_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND: {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            FillRect((HDC)wParam, &rc, g_brush_panel);
+            return 1;
+        }
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = (HDC)wParam;
+            SetTextColor(hdc, COLOR_APP_TEXT);
+            SetBkColor(hdc, COLOR_APP_FIELD_BG);
+            return (LRESULT)g_brush_field;
+        }
+        case WM_SIZE: {
+            int w = LOWORD(lParam);
+            int h = HIWORD(lParam);
+            MoveWindow(GetDlgItem(hwnd, IDC_UPTIME_VIEW_EDIT), 12, 12, w - 24, h - 52, TRUE);
+            MoveWindow(GetDlgItem(hwnd, IDC_UPTIME_VIEW_CLOSE_BTN), w - 12 - 80, h - 32, 80, 24, TRUE);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDC_UPTIME_VIEW_CLOSE_BTN && HIWORD(wParam) == BN_CLICKED) {
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_DESTROY:
+            g_uptime_view_hwnd = NULL;
+            return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wParam, lParam);
+}
+
+/* ECM's Channel Uptime History table as monospace text: one row per unit,
+ * Record 1 (Newest) .. Record 5 (Oldest), "--:--:--  --/--/----" for an
+ * empty slot. A snapshot - reopen it to see sessions that ended since. */
+static void on_uptime_history_clicked(void) {
+    static bool class_registered;
+    static char text[4096];
+    int idx, r, len = 0;
+    int win_w = 980, win_h = 440;
+    HWND edit_ctrl;
+
+    if (g_uptime_view_hwnd) {
+        DestroyWindow(g_uptime_view_hwnd); /* reopen fresh with the latest sessions */
+    }
+    if (!class_registered) {
+        WNDCLASSEXA wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = uptime_view_wnd_proc;
+        wc.hInstance = g_hinst;
+        wc.hCursor = LoadCursorA(NULL, MAKEINTRESOURCEA(32512)); /* IDC_ARROW */
+        wc.lpszClassName = "ECMUptimeViewWnd";
+        RegisterClassExA(&wc);
+        class_registered = true;
+    }
+
+    len += wsprintfA(text + len, "%-7s", "Unit");
+    for (r = 0; r < SESSION_HISTORY_LEN; r++) {
+        char head[24];
+        if (r == 0) lstrcpyA(head, "Record 1 (Newest)");
+        else if (r == SESSION_HISTORY_LEN - 1) wsprintfA(head, "Record %d (Oldest)", r + 1);
+        else wsprintfA(head, "Record %d", r + 1);
+        len += wsprintfA(text + len, "%-24s", head);
+    }
+    len += wsprintfA(text + len, "\r\n");
+    for (idx = 0; idx < MAX_CHANNELS; idx++) {
+        len += wsprintfA(text + len, "CH %02d  ", idx + 1);
+        for (r = 0; r < SESSION_HISTORY_LEN; r++) {
+            char cell[40];
+            if (r < g_session_count[idx]) {
+                char dur[24];
+                format_uptime(dur, g_session_history[idx][r].seconds);
+                wsprintfA(cell, "%s  %s", dur, g_session_history[idx][r].date);
+            } else {
+                lstrcpyA(cell, "--:--:--  --/--/----");
+            }
+            len += wsprintfA(text + len, "%-24s", cell);
+        }
+        len += wsprintfA(text + len, "\r\n");
+    }
+
+    {
+        RECT win_rc = { 0, 0, 0, 0 };
+        RECT screen_rc;
+        int x, y;
+        win_rc.right = win_w;
+        win_rc.bottom = win_h;
+        AdjustWindowRectEx(&win_rc, WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME, FALSE, 0);
+        SystemParametersInfoA(SPI_GETWORKAREA, 0, &screen_rc, 0);
+        x = screen_rc.left + ((screen_rc.right - screen_rc.left) - (win_rc.right - win_rc.left)) / 2;
+        y = screen_rc.top + ((screen_rc.bottom - screen_rc.top) - (win_rc.bottom - win_rc.top)) / 2;
+        g_uptime_view_hwnd = CreateWindowExA(0, "ECMUptimeViewWnd", "Channel Uptime History",
+                                              WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+                                              x, y, win_rc.right - win_rc.left, win_rc.bottom - win_rc.top,
+                                              g_hwnd, NULL, g_hinst, NULL);
+    }
+    if (!g_uptime_view_hwnd) {
+        return;
+    }
+    edit_ctrl = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", text,
+                                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL |
+                                 ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
+                                 12, 12, win_w - 24, win_h - 52, g_uptime_view_hwnd,
+                                 (HMENU)(INT_PTR)IDC_UPTIME_VIEW_EDIT, g_hinst, NULL);
+    if (edit_ctrl) {
+        SendMessageA(edit_ctrl, WM_SETFONT, (WPARAM)g_mono_font, TRUE);
+    }
+    {
+        HWND close_btn = CreateWindowExA(0, "BUTTON", "Close",
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                          win_w - 12 - 80, win_h - 32, 80, 24, g_uptime_view_hwnd,
+                                          (HMENU)(INT_PTR)IDC_UPTIME_VIEW_CLOSE_BTN, g_hinst, NULL);
+        if (close_btn) {
+            SendMessageA(close_btn, WM_SETFONT, (WPARAM)g_font, TRUE);
+        }
+    }
+    ShowWindow(g_uptime_view_hwnd, SW_SHOW);
+}
+
+/* ---- ECM's system report (CSV) ---- */
+
+/* The company name heading the report (ECM: MILITRONIX by default,
+ * editable - this app's own wordmark, HELIX DEFENSE, here). Stored in the
+ * .ini as [Branding] CompanyName. */
+static void get_company_name(char *out, int size) {
+    char path[MAX_PATH + 8];
+    get_ini_path(path);
+    GetPrivateProfileStringA("Branding", "CompanyName", "", out, (DWORD)size, path);
+    if (out[0] == '\0') {
+        lstrcpynA(out, "HELIX DEFENSE", size);
+    }
+}
+
+/* One CSV field: quoted, with any " doubled (log lines can contain commas). */
+static void csv_field(HANDLE f, const char *text, bool last) {
+    DWORD written;
+    char quote = '"';
+    WriteFile(f, &quote, 1, &written, NULL);
+    for (; *text; text++) {
+        if (*text == '"') {
+            WriteFile(f, &quote, 1, &written, NULL);
+        }
+        WriteFile(f, text, 1, &written, NULL);
+    }
+    WriteFile(f, &quote, 1, &written, NULL);
+    WriteFile(f, last ? "\r\n" : ",", last ? 2 : 1, &written, NULL);
+}
+
+static void csv_row(HANDLE f, const char *const *fields, int count) {
+    int i;
+    for (i = 0; i < count; i++) {
+        csv_field(f, fields[i], i == count - 1);
+    }
+}
+
+/* ECM's "Save Tactical System Report": company + timestamp, average
+ * temperature and kill switch, one row per unit (what it's set to, its
+ * uptime and last session), then every Activity Log line. Everything is
+ * this app's own commanded state - there's no readback from the rack. */
+static void on_save_report_clicked(HWND hwnd) {
+    char path[MAX_PATH];
+    OPENFILENAMEA ofn;
+    HANDLE f;
+    DWORD written;
+    char company[64], line[160], buf[64];
+    SYSTEMTIME st;
+    float avg_c;
+    int i, tripped = 0;
+    HWND list = GetDlgItem(g_hwnd, IDC_LOG_LISTBOX);
+    int count = (int)SendMessageA(list, LB_GETCOUNT, 0, 0);
+    static const char *const columns[] = {
+        "Channel", "Output", "Mode", "Band", "Frequency", "Level", "Kill switch",
+        "Total uptime", "Last session", "Last session ended"
+    };
+
+    lstrcpyA(path, "system_report.csv");
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = "CSV Files (*.csv)\0*.csv\0All Files\0*.*\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = sizeof(path);
+    ofn.lpstrDefExt = "csv";
+    ofn.lpstrTitle = "Save System Report";
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameA(&ofn)) {
+        return; /* cancelled */
+    }
+
+    f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        ui_show_warning_with_last_error("Save Report: could not write the file");
+        return;
+    }
+    WriteFile(f, "\xEF\xBB\xBF", 3, &written, NULL); /* UTF-8 BOM - Excel opens it cleanly */
+
+    get_company_name(company, sizeof(company));
+    wsprintfA(line, "%s - System Report", company);
+    {
+        const char *row[1];
+        row[0] = line;
+        csv_row(f, row, 1);
+    }
+    GetLocalTime(&st);
+    wsprintfA(buf, "%04u-%02u-%02u %02u:%02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    {
+        const char *row[2];
+        row[0] = "Generated";
+        row[1] = buf;
+        csv_row(f, row, 2);
+    }
+    if (sensor_average_temperature(&g_sensor, &avg_c)) {
+        wsprintfA(buf, "%d.%d C", (int)avg_c, (int)(avg_c * 10) % 10);
+    } else {
+        lstrcpyA(buf, "no reading");
+    }
+    {
+        const char *row[2];
+        row[0] = "Average amplifier temperature";
+        row[1] = buf;
+        csv_row(f, row, 2);
+    }
+    line[0] = '\0';
+    for (i = 0; i < MAX_CHANNELS; i++) {
+        if (g_kill_switch_tripped[i]) {
+            wsprintfA(line + lstrlenA(line), "%sCH%02d", tripped ? ", " : "", i + 1);
+            tripped++;
+        }
+    }
+    if (tripped) {
+        lstrcatA(line, " tripped");
+    } else {
+        lstrcpyA(line, "clear");
+    }
+    {
+        const char *row[2];
+        row[0] = "Kill switch";
+        row[1] = line;
+        csv_row(f, row, 2);
+    }
+    WriteFile(f, "\r\n", 2, &written, NULL);
+    csv_row(f, columns, 10);
+
+    for (i = 0; i < MAX_CHANNELS; i++) {
+        const ChannelState *ch = channels_get(i);
+        char unit[8], mode[48], range[24], uptime[24], last[24], last_date[12];
+        const char *row[10];
+        int band = ch->band;
+        int freq = channel_band_freq_mhz(i, band);
+        int half_bw = channel_band_bandwidth_mhz(i, band) / 2;
+        wsprintfA(unit, "CH %02d", i + 1);
+        wsprintfA(mode, "%s (%s)", proto_mode_label(ch->mode), proto_mode_name(ch->mode));
+        wsprintfA(range, "%d-%d MHz", freq - half_bw, freq + half_bw);
+        format_uptime(uptime, channel_uptime_seconds(i));
+        if (g_session_count[i] > 0) {
+            format_uptime(last, g_session_history[i][0].seconds);
+            lstrcpynA(last_date, g_session_history[i][0].date, (int)sizeof(last_date));
+        } else {
+            last[0] = '\0';
+            last_date[0] = '\0';
+        }
+        row[0] = unit;
+        row[1] = ch->output_on ? "ON" : "OFF";
+        row[2] = mode;
+        row[3] = channel_band_long_name(i, band);
+        row[4] = range;
+        row[5] = ch->output_on ? LEVEL_LABELS[ch->level] : "Off";
+        row[6] = g_kill_switch_tripped[i] ? "TRIPPED" : "ok";
+        row[7] = uptime;
+        row[8] = last;
+        row[9] = last_date;
+        csv_row(f, row, 10);
+    }
+
+    WriteFile(f, "\r\n", 2, &written, NULL);
+    {
+        const char *row[1];
+        row[0] = "Log";
+        csv_row(f, row, 1);
+        for (i = 0; i < count; i++) {
+            char entry[160];
+            SendMessageA(list, LB_GETTEXT, (WPARAM)i, (LPARAM)entry);
+            row[0] = entry;
+            csv_row(f, row, 1);
+        }
+    }
+    CloseHandle(f);
+    log_add_status_change("Save Report: system report written");
+}
+
+static void load_sound_setting(void) {
+    char path[MAX_PATH + 8];
+    get_ini_path(path);
+    g_sound_enabled = GetPrivateProfileIntA("Sound", "Enabled", 1, path) != 0;
+    SetDlgItemTextA(g_hwnd, IDC_SOUND_TOGGLE_BTN, g_sound_enabled ? "Sound: On" : "Sound: Off");
+}
+
+static void set_sound_enabled(bool enabled) {
+    char path[MAX_PATH + 8];
+    g_sound_enabled = enabled;
+    get_ini_path(path);
+    WritePrivateProfileStringA("Sound", "Enabled", enabled ? "1" : "0", path);
+    SetDlgItemTextA(g_hwnd, IDC_SOUND_TOGGLE_BTN, enabled ? "Sound: On" : "Sound: Off");
+    InvalidateRect(GetDlgItem(g_hwnd, IDC_SOUND_TOGGLE_BTN), NULL, FALSE);
+    log_add_status_change(enabled ? "Alert sounds on" : "Alert sounds muted");
+    play_sound(SOUND_NORMAL); /* no-op when muted */
+}
+
+/* ECM's "Update Name" prompt for the company name under the logo. */
+static INT_PTR CALLBACK company_name_dlg_proc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    (void)lParam;
+    switch (msg) {
+        case WM_INITDIALOG:
+            SendDlgItemMessageA(dlg, IDC_COMPANY_NAME_EDIT, EM_LIMITTEXT, sizeof(g_company_name) - 1, 0);
+            SetDlgItemTextA(dlg, IDC_COMPANY_NAME_EDIT, g_company_name);
+            SendDlgItemMessageA(dlg, IDC_COMPANY_NAME_EDIT, EM_SETSEL, 0, -1);
+            SetFocus(GetDlgItem(dlg, IDC_COMPANY_NAME_EDIT));
+            return FALSE; /* focus set above */
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDOK) {
+                char name[sizeof(g_company_name)];
+                char *start = name;
+                int end;
+                GetDlgItemTextA(dlg, IDC_COMPANY_NAME_EDIT, name, sizeof(name));
+                while (*start == ' ') start++;
+                end = lstrlenA(start);
+                while (end > 0 && start[end - 1] == ' ') start[--end] = '\0';
+                {
+                    char path[MAX_PATH + 8];
+                    get_ini_path(path);
+                    /* Empty = back to the default (the key is removed). */
+                    WritePrivateProfileStringA("Branding", "CompanyName", start[0] ? start : NULL, path);
+                }
+                EndDialog(dlg, IDOK);
+                return TRUE;
+            }
+            if (LOWORD(wParam) == IDCANCEL) {
+                EndDialog(dlg, IDCANCEL);
+                return TRUE;
+            }
+            break;
+        default:
+            break;
+    }
+    return FALSE;
+}
+
+static void on_company_name_clicked(HWND hwnd) {
+    char line[96];
+    char before[sizeof(g_company_name)];
+    lstrcpynA(before, g_company_name, (int)sizeof(before));
+    if (DialogBoxParamA(g_hinst, MAKEINTRESOURCEA(IDD_COMPANY_NAME), hwnd, company_name_dlg_proc, 0) != IDOK) {
+        return;
+    }
+    get_company_name(g_company_name, sizeof(g_company_name));
+    if (lstrcmpA(before, g_company_name) == 0) {
+        return;
+    }
+    InvalidateRect(g_header_panel, NULL, FALSE);
+    wsprintfA(line, "Company name -> %s", g_company_name);
+    log_add_status_change(line);
+}
+
+/* ---- ECM's temperature status tiers (rack-wide average) ----
+ * >= 40 CRITICAL, >= 35 WARNING, >= 32 LOW ALERT, >= 28 NORMAL, else
+ * OPTIMAL - ECM's thresholds and colors (temp_tier_for()/
+ * temp_tier_color()). Shown under the AVG TEMP number; a change is
+ * logged, and rising into WARNING or CRITICAL sounds the error tone.
+ * Status only - the kill switch (KILL_SWITCH_THRESHOLD_C) is unchanged.
+ * -1 = no reading. */
+static int g_temp_tier = -1;
+
+static void update_temp_status(void) {
+    float avg_c;
+    bool has_avg = sensor_average_temperature(&g_sensor, &avg_c);
+    int tier = has_avg ? temp_tier_for(avg_c) : -1;
+    char line[80];
+    if (tier == g_temp_tier) {
+        return;
+    }
+    if (has_avg) {
+        int tenths = (int)(avg_c * 10.0f + (avg_c >= 0 ? 0.5f : -0.5f));
+        wsprintfA(line, "TEMP STATUS: %s (%s%d.%d C average)", TEMP_TIER_NAMES[tier],
+                  tenths < 0 ? "-" : "", abs(tenths) / 10, abs(tenths) % 10);
+    } else {
+        lstrcpyA(line, "TEMP STATUS: NO DATA");
+    }
+    log_add_status_change(line);
+    if (tier >= 3 && tier > g_temp_tier) {
+        play_sound(SOUND_ERROR);
+    }
+    g_temp_tier = tier;
+    InvalidateRect(g_avg_temp_block, NULL, FALSE);
 }
 
 /* Writes whatever's currently in the Sensor Port combo - called right
@@ -5264,10 +6486,7 @@ static void build_controls(HWND hwnd) {
      * kill-switch-tripped, ON/level skip a tripped channel. The action
      * controls are also disabled alongside every per-channel control
      * until RS422 connects - see set_channel_controls_enabled(). Row 2
-     * (the old mode combo + Set row) is deliberately left blank now -
-     * every channel is Pseudo Random Noise only, so there's nothing left
-     * to bulk-set a mode to (direct decision, removing the mode combo
-     * everywhere in the app). */
+     * is the mode dropdown + Set (ECM's batch modulation apply). */
     {
         HWND row_select_combo;
         int ri;
@@ -5294,23 +6513,36 @@ static void build_controls(HWND hwnd) {
         add_ctrl(hwnd, "BUTTON", "Card Click: Off", BS_OWNERDRAW | WS_TABSTOP,
                  740 + BULK_X_SHIFT, 22, 138, 22, IDC_BULK_TOGGLE_BTN);
 
-        /* Shifted up 30px from their old y (84/116/140) to close the gap
-         * the removed mode combo + Set row left behind - see this
-         * block's own comment above. High/Medium/Low/Off (below) stay
-         * put, since they still can't move any higher without colliding
-         * with the title row above them. */
+        /* Mode dropdown + Set for every selected unit at once (ECM's
+         * bulk modulation apply) - back in the row it had before the
+         * PRN-only build, with the rows below moved back down to their
+         * original y (84/116/140). One password prompt covers the whole
+         * batch for PRN Mode 2/3 and CW - see bulk_apply_mode(). */
+        {
+            HWND bulk_mode_combo = add_ctrl(hwnd, "COMBOBOX", NULL, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP,
+                                             470 + BULK_X_SHIFT, 54, 230, 140, IDC_BULK_MODE_COMBO);
+            int mi;
+            for (mi = 0; mi < PROTO_MODE_COUNT; mi++) {
+                SendMessageA(bulk_mode_combo, CB_ADDSTRING, 0, (LPARAM)proto_mode_label((uint8_t)mi));
+            }
+            SendMessageA(bulk_mode_combo, CB_SETCURSEL, PROTO_MODE_WHITE_NOISE, 0);
+            make_combo_readonly(bulk_mode_combo);
+            add_ctrl(hwnd, "BUTTON", "Set", BS_OWNERDRAW | WS_TABSTOP,
+                     710 + BULK_X_SHIFT, 54, 60, 20, IDC_BULK_SET_BTN);
+        }
+
         add_ctrl(hwnd, "BUTTON", "ON", BS_OWNERDRAW | WS_TABSTOP,
-                 470 + BULK_X_SHIFT, 54, 110, 22, IDC_BULK_ON_BTN);
+                 470 + BULK_X_SHIFT, 84, 110, 22, IDC_BULK_ON_BTN);
         add_ctrl(hwnd, "BUTTON", "OFF", BS_OWNERDRAW | WS_TABSTOP,
-                 590 + BULK_X_SHIFT, 54, 110, 22, IDC_BULK_OFF_BTN);
+                 590 + BULK_X_SHIFT, 84, 110, 22, IDC_BULK_OFF_BTN);
 
         add_ctrl(hwnd, "BUTTON", "Clear", BS_OWNERDRAW | WS_TABSTOP,
-                 470 + BULK_X_SHIFT, 86, 90, 20, IDC_BULK_CLEAR_BTN);
+                 470 + BULK_X_SHIFT, 116, 90, 20, IDC_BULK_CLEAR_BTN);
         /* Select All's real value is the opposite case: select all,
          * then uncheck the few you want left out, instead of clicking
          * 12+ individual checkboxes by hand. */
         add_ctrl(hwnd, "BUTTON", "Select All", BS_OWNERDRAW | WS_TABSTOP,
-                 568 + BULK_X_SHIFT, 86, 90, 20, IDC_BULK_SELECT_ALL_BTN);
+                 568 + BULK_X_SHIFT, 116, 90, 20, IDC_BULK_SELECT_ALL_BTN);
 
         /* Quick-select presets - see bulk_select_row() and
          * IDC_BULK_ROWSELECT_COMBO's comment in resource.h. Applies
@@ -5319,7 +6551,7 @@ static void build_controls(HWND hwnd) {
          * simple. Starts on "Custom" (last item) so it doesn't fire a
          * selection change the instant the window opens. */
         row_select_combo = add_ctrl(hwnd, "COMBOBOX", NULL, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP,
-                                     470 + BULK_X_SHIFT, 110, 188, 120, IDC_BULK_ROWSELECT_COMBO);
+                                     470 + BULK_X_SHIFT, 140, 188, 120, IDC_BULK_ROWSELECT_COMBO);
         for (ri = 0; ri < (int)(sizeof(row_select_items) / sizeof(row_select_items[0])); ri++) {
             SendMessageA(row_select_combo, CB_ADDSTRING, 0, (LPARAM)row_select_items[ri]);
         }
@@ -5358,6 +6590,10 @@ static void build_controls(HWND hwnd) {
      * doesn't end until y=186 (HEADER_H=180, panel starts at y=6). */
     add_ctrl(hwnd, "BUTTON", "Highest Temps", BS_OWNERDRAW | WS_TABSTOP,
              1025 + AMBIENT_X_SHIFT, 110, 140, 24, IDC_HIGHEST_TEMP_LOG_BTN);
+    /* ECM's alert sounds on/off (mostly temperature/hardware alarms, so
+     * it lives under Highest Temps). Text set by load_sound_setting(). */
+    add_ctrl(hwnd, "BUTTON", "Sound: On", BS_OWNERDRAW | WS_TABSTOP,
+             1025 + AMBIENT_X_SHIFT, 140, 140, 24, IDC_SOUND_TOGGLE_BTN);
     /* Kill Switch status/trip/reset moved out into each card's own
      * status line. The Avg pill and the Command Panel (Close All/Open
      * All/Open Log/Icon/Reset to Default) both moved out too - the
@@ -5405,7 +6641,7 @@ static void build_controls(HWND hwnd) {
     }
 
     g_log_header_icon = add_header_icon(hwnd, 22, LOG_PANEL_Y + 10, ICON_LIST);
-    g_log_header_lbl = add_header(hwnd, "Activity Log", 40, LOG_PANEL_Y + 10, 200, 18);
+    g_log_header_lbl = add_header(hwnd, "Activity Log", 40, LOG_PANEL_Y + 10, 110, 18); /* 110, not 200: room for Uptime History */
     /* Right edge of both the Clear button and the listbox is pinned to
      * the same margin (12px in from the panel's own right edge,
      * matching the 12px left margin: content starts at x=22, panel at
@@ -5418,8 +6654,15 @@ static void build_controls(HWND hwnd) {
      * everywhere else two buttons sit side by side on this panel. */
     add_ctrl(hwnd, "BUTTON", "View Full", BS_OWNERDRAW | WS_TABSTOP,
              SIDEBAR_X + SIDEBAR_W - 12 - 60 - 8 - 76, LOG_PANEL_Y + 8, 76, 20, IDC_LOG_VIEW_BTN);
+    /* ECM's Channel Uptime History - left of View Full, same 8px gap. */
+    add_ctrl(hwnd, "BUTTON", "Uptime History", BS_OWNERDRAW | WS_TABSTOP,
+             SIDEBAR_X + SIDEBAR_W - 12 - 60 - 8 - 76 - 8 - 110, LOG_PANEL_Y + 8, 110, 20, IDC_UPTIME_HISTORY_BTN);
+    /* ECM's TX LINK strip, between the header and the log lines it
+     * summarizes - see draw_tx_link(). The listbox gives up 50px for it. */
+    add_ctrl(hwnd, "STATIC", NULL, SS_OWNERDRAW,
+             22, LOG_PANEL_Y + 34, SIDEBAR_W + SIDEBAR_X - 34, 44, IDC_TX_LINK_GRAPH);
     add_ctrl(hwnd, "LISTBOX", NULL, LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP | WS_BORDER,
-             22, LOG_PANEL_Y + 34, SIDEBAR_W + SIDEBAR_X - 34, LOG_PANEL_H - 46, IDC_LOG_LISTBOX);
+             22, LOG_PANEL_Y + 84, SIDEBAR_W + SIDEBAR_X - 34, LOG_PANEL_H - 96, IDC_LOG_LISTBOX);
     /* WS_HSCROLL alone does nothing on a listbox until it's told how far
      * there is to scroll - a long line (like a warning with a Win32
      * error message appended, see ui_show_warning_with_last_error())
@@ -5467,8 +6710,13 @@ static void build_controls(HWND hwnd) {
              GRID_LEFT + 12, SUMMARY_PANEL_Y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_ROW3_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, IDC_LOAD_CONFIG_BTN);
     add_ctrl(hwnd, "BUTTON", "Save Config", BS_OWNERDRAW | WS_TABSTOP,
              GRID_LEFT + SUMMARY_CMD_COL2_X, SUMMARY_PANEL_Y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_ROW3_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, IDC_SAVE_CONFIG_BTN);
+    /* Reset to Default gave up the right half of its row to Save Report
+     * (ECM's system report) - same row, same height, the grid's two
+     * columns like every row above it. */
     add_ctrl(hwnd, "BUTTON", "Reset to Default", BS_OWNERDRAW | WS_TABSTOP,
-             GRID_LEFT + 12, SUMMARY_PANEL_Y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_RESET_Y, COMMANDS_COL_W, SUMMARY_CMD_ROW_H, IDC_RESET_TO_DEFAULT_BTN);
+             GRID_LEFT + 12, SUMMARY_PANEL_Y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_RESET_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, IDC_RESET_TO_DEFAULT_BTN);
+    add_ctrl(hwnd, "BUTTON", "Save Report", BS_OWNERDRAW | WS_TABSTOP,
+             GRID_LEFT + SUMMARY_CMD_COL2_X, SUMMARY_PANEL_Y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_RESET_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, IDC_SAVE_REPORT_BTN);
     /* AVG TEMP/Mode/Highest Temp Today's shared content row - Commands
      * (above) is now this same row's leftmost column, so AVG TEMP
      * starts after it instead of at GRID_LEFT + 12 directly. Same
@@ -5576,7 +6824,9 @@ static void position_channel_card(HWND hwnd, int index, int x, int y, int card_w
     PLACE(GetDlgItem(hwnd, channel_select_id(index)), x + card_w - SX(24), y + SY(6), 16, 16);
     PLACE(g_card_icon[index], x + SX(8), y + SY(6), 14, 14);
     PLACE(g_card_header[index], x + SX(26), y + SY(6), SX(58), SY(16));
-    PLACE(g_card_mode_lbl[index], x + SX(8), y + SY(24), SX(134), SY(16));
+    PLACE(GetDlgItem(hwnd, channel_mode_id(index)), x + SX(8), y + SY(24), SX(98), 100);
+    place_combo_overlays(hwnd, GetDlgItem(hwnd, channel_mode_id(index)), g_card_combo_overlays[index]);
+    PLACE(GetDlgItem(hwnd, channel_set_id(index)), x + SX(110), y + SY(24), SX(32), SY(21));
 
     PLACE(GetDlgItem(hwnd, channel_on_id(index)), x + SX(8), y + SY(47), SX(60), SY(21));
     PLACE(GetDlgItem(hwnd, channel_off_id(index)), x + SX(72), y + SY(47), SX(60), SY(21));
@@ -5589,6 +6839,12 @@ static void position_channel_card(HWND hwnd, int index, int x, int y, int card_w
     PLACE(GetDlgItem(hwnd, channel_lbl_medium_id(index)), x + SX(194), y + SY(42), SX(44), SY(14));
     PLACE(GetDlgItem(hwnd, channel_lbl_low_id(index)), x + SX(194), y + SY(60), SX(44), SY(14));
     PLACE(GetDlgItem(hwnd, channel_lbl_off_id(index)), x + SX(194), y + SY(78), SX(44), SY(14));
+    if (channel_has_split_bands(index)) {
+        int b;
+        for (b = BAND_FULL; b <= BAND_DL; b++) {
+            PLACE(GetDlgItem(hwnd, channel_band_id(index, b)), x + SX(242), y + SY(28 + b * 22), SX(24), SY(18));
+        }
+    }
 
 #undef SX
 #undef SY
@@ -5760,7 +7016,8 @@ static void relayout_for_size(HWND hwnd, int client_w, int client_h) {
         MoveWindow(GetDlgItem(hwnd, IDC_CMD_CHANGE_ICON_BTN), grid_left + SUMMARY_CMD_COL2_X, summary_y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_ROW2_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, FALSE);
         MoveWindow(GetDlgItem(hwnd, IDC_LOAD_CONFIG_BTN), grid_left + 12, summary_y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_ROW3_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, FALSE);
         MoveWindow(GetDlgItem(hwnd, IDC_SAVE_CONFIG_BTN), grid_left + SUMMARY_CMD_COL2_X, summary_y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_ROW3_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, FALSE);
-        MoveWindow(GetDlgItem(hwnd, IDC_RESET_TO_DEFAULT_BTN), grid_left + 12, summary_y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_RESET_Y, COMMANDS_COL_W, SUMMARY_CMD_ROW_H, FALSE);
+        MoveWindow(GetDlgItem(hwnd, IDC_RESET_TO_DEFAULT_BTN), grid_left + 12, summary_y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_RESET_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, FALSE);
+        MoveWindow(GetDlgItem(hwnd, IDC_SAVE_REPORT_BTN), grid_left + SUMMARY_CMD_COL2_X, summary_y + SUMMARY_CONTENT_BLOCK_Y + SUMMARY_CMD_RESET_Y, SUMMARY_CMD_BTN_W, SUMMARY_CMD_ROW_H, FALSE);
         MoveWindow(g_avg_temp_caption_lbl, avg_x, summary_y + SUMMARY_CONTENT_Y, AVG_TEMP_BLOCK_W, 16, FALSE);
         MoveWindow(g_avg_temp_block, avg_x, summary_y + SUMMARY_CONTENT_BLOCK_Y, AVG_TEMP_BLOCK_W, MODE_ICON_SIZE, FALSE);
         MoveWindow(g_highest_temp_caption_lbl, highest_x, summary_y + SUMMARY_CONTENT_Y, HIGHEST_TEMP_BLOCK_W, 16, FALSE);
@@ -5770,10 +7027,12 @@ static void relayout_for_size(HWND hwnd, int client_w, int client_h) {
     }
 
     MoveWindow(g_log_header_icon, 22, log_y + 10, 14, 14, FALSE);
-    MoveWindow(g_log_header_lbl, 40, log_y + 10, 200, 18, FALSE);
-    MoveWindow(GetDlgItem(hwnd, IDC_LOG_LISTBOX), 22, log_y + 34, sidebar_w + SIDEBAR_X - 34, LOG_PANEL_H - 46, FALSE);
+    MoveWindow(g_log_header_lbl, 40, log_y + 10, 110, 18, FALSE);
+    MoveWindow(GetDlgItem(hwnd, IDC_TX_LINK_GRAPH), 22, log_y + 34, sidebar_w + SIDEBAR_X - 34, 44, FALSE);
+    MoveWindow(GetDlgItem(hwnd, IDC_LOG_LISTBOX), 22, log_y + 84, sidebar_w + SIDEBAR_X - 34, LOG_PANEL_H - 96, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_LOG_CLEAR_BTN), SIDEBAR_X + sidebar_w - 12 - 60, log_y + 8, 60, 20, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_LOG_VIEW_BTN), SIDEBAR_X + sidebar_w - 12 - 60 - 8 - 76, log_y + 8, 76, 20, FALSE);
+    MoveWindow(GetDlgItem(hwnd, IDC_UPTIME_HISTORY_BTN), SIDEBAR_X + sidebar_w - 12 - 60 - 8 - 76 - 8 - 110, log_y + 8, 110, 20, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_SPECTRUM_UNIT_COMBO), 236, SIDEBAR_CONTENT_TOP + 8, 56, 140, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_SPECTRUM_ALL_BTN), SIDEBAR_X + sidebar_w - 12 - 60, SIDEBAR_CONTENT_TOP + 8, 60, 20, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_SPECTRUM_PLOT), 22, SIDEBAR_CONTENT_TOP + 34,
@@ -5899,6 +7158,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             refresh_port_list();
             refresh_sensor_port_list();
             load_sensor_port();
+            load_session_history();
+            load_sound_setting();
+            get_company_name(g_company_name, sizeof(g_company_name));
             load_custom_logo();
             apply_custom_app_icon(hwnd);
             load_branding_icon(hwnd);
@@ -5909,6 +7171,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ccb.on_error = conn_on_error;
             conn_init(&g_conn, ccb);
             channels_init(&g_conn);
+            channels_set_tx_hook(tx_on_result);
             /* load_channel_settings() intentionally NOT called - direct
              * decision: every launch starts every channel at its plain
              * channels_init() defaults (White Noise, OFF) regardless of
@@ -6086,6 +7349,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 ui_refresh_sensor();
                 check_kill_switch();
+                update_temp_status();
 
                 /* Per-channel uptime accounting - every tick (cheap: just
                  * comparing output_on to last tick's value), so the
@@ -6098,7 +7362,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         if (on && !g_channel_on_prev[ci]) {
                             g_channel_on_since_ms[ci] = GetTickCount64();
                         } else if (!on && g_channel_on_prev[ci]) {
-                            g_channel_uptime_base_seconds[ci] += (GetTickCount64() - g_channel_on_since_ms[ci]) / 1000;
+                            ULONGLONG session = (GetTickCount64() - g_channel_on_since_ms[ci]) / 1000;
+                            g_channel_uptime_base_seconds[ci] += session;
+                            record_session(ci, session);
                         }
                         g_channel_on_prev[ci] = on;
                     }
@@ -6126,7 +7392,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
 
+        case WM_SETCURSOR:
+            /* Hand cursor over the wordmark - it's clickable now. The
+             * header panel has no SS_NOTIFY, so the mouse is ours there. */
+            if ((HWND)wParam == hwnd && LOWORD(lParam) == HTCLIENT) {
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                if (pt.x >= WORDMARK_LEFT && pt.x < WORDMARK_RIGHT && pt.y >= WORDMARK_TOP && pt.y < WORDMARK_BOTTOM) {
+                    SetCursor(LoadCursorA(NULL, MAKEINTRESOURCEA(32649))); /* IDC_HAND */
+                    return TRUE;
+                }
+            }
+            break;
+
         case WM_LBUTTONDOWN: {
+            {
+                int wx = (short)LOWORD(lParam);
+                int wy = (short)HIWORD(lParam);
+                if (wx >= WORDMARK_LEFT && wx < WORDMARK_RIGHT && wy >= WORDMARK_TOP && wy < WORDMARK_BOTTOM) {
+                    on_company_name_clicked(hwnd);
+                    return 0;
+                }
+            }
             /* Only ever reaches here for a click on truly empty client
              * area that no child control claims - every real button/
              * combo/gauge/label still gets its own click first and
@@ -6219,6 +7507,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SendDlgItemMessageA(hwnd, IDC_LOG_LISTBOX, LB_RESETCONTENT, 0, 0);
                 return 0;
             }
+            if (id == IDC_UPTIME_HISTORY_BTN && code == BN_CLICKED) {
+                on_uptime_history_clicked();
+                return 0;
+            }
             if (id == IDC_LOG_VIEW_BTN && code == BN_CLICKED) {
                 on_log_view_clicked();
                 return 0;
@@ -6268,6 +7560,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, btn_rc.left, btn_rc.bottom, 0, hwnd, NULL);
                 PostMessageA(hwnd, WM_NULL, 0, 0); /* MSDN-recommended after TrackPopupMenu */
                 DestroyMenu(menu);
+                return 0;
+            }
+            if (id == IDC_SOUND_TOGGLE_BTN && code == BN_CLICKED) {
+                set_sound_enabled(!g_sound_enabled);
+                return 0;
+            }
+            if (id == IDC_SAVE_REPORT_BTN && code == BN_CLICKED) {
+                on_save_report_clicked(hwnd);
                 return 0;
             }
             if (id == IDC_RESET_TO_DEFAULT_BTN && code == BN_CLICKED) {
@@ -6334,6 +7634,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 bulk_apply_level(LEVEL_MEDIUM);
                 return 0;
             }
+            if (id == IDC_BULK_SET_BTN && code == BN_CLICKED) {
+                int sel = (int)SendDlgItemMessageA(hwnd, IDC_BULK_MODE_COMBO, CB_GETCURSEL, 0, 0);
+                if (sel >= 0 && sel < PROTO_MODE_COUNT) {
+                    bulk_apply_mode(hwnd, (uint8_t)sel);
+                }
+                return 0;
+            }
             if (id == IDC_BULK_LOW_BTN && code == BN_CLICKED) {
                 bulk_apply_level(LEVEL_LOW);
                 return 0;
@@ -6365,12 +7672,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                      * kill switch can't be trivially defeated by just
                      * clicking a channel back on before acknowledging it -
                      * that's the whole point of "manual reset only". */
-                    if (offset == IDC_CH_ON_OFFSET && code == BN_CLICKED) {
+                    if (offset == IDC_CH_SET_OFFSET && code == BN_CLICKED) {
+                        on_channel_set_mode_clicked(hwnd, idx);
+                    } else if (offset >= IDC_CH_BAND_FL_OFFSET && offset <= IDC_CH_BAND_DL_OFFSET && code == BN_CLICKED) {
+                        on_band_clicked(idx, offset - IDC_CH_BAND_FL_OFFSET);
+                    } else if (offset == IDC_CH_ON_OFFSET && code == BN_CLICKED) {
                         if (!g_kill_switch_tripped[idx]) {
                             channel_turn_output_on(idx);
+                            play_sound(SOUND_NORMAL);
+                        } else {
+                            play_sound(SOUND_ERROR);
                         }
                     } else if (offset == IDC_CH_OFF_OFFSET && code == BN_CLICKED) {
                         channel_turn_output_off(idx);
+                        play_sound(SOUND_NORMAL);
                     } else if (offset == IDC_CH_STATUS_OFFSET && code == STN_CLICKED) {
                         on_unit_kill_reset(idx);
                     } else if (offset == IDC_CH_SELECT_OFFSET && code == BN_CLICKED) {
@@ -6534,6 +7849,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SelectObject(dis->hDC, old_font);
                 return TRUE;
             }
+            if (dis->CtlType == ODT_STATIC && dis->CtlID == IDC_TX_LINK_GRAPH) {
+                draw_tx_link(dis);
+                return TRUE;
+            }
             if (dis->CtlType == ODT_BUTTON) {
                 char text[64];
                 bool disabled = (dis->itemState & ODS_DISABLED) != 0;
@@ -6679,6 +7998,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                  * in - reported directly). OFF-active now gets a muted
                  * gray fill instead: still visibly "the current state",
                  * just not shouting about it. */
+                if (offset >= IDC_CH_BAND_FL_OFFSET && offset <= IDC_CH_BAND_DL_OFFSET) {
+                    bool selected = channel_effective_band(idx) == (uint8_t)(offset - IDC_CH_BAND_FL_OFFSET);
+                    HBRUSH fill = !selected ? g_brush_panel : disabled ? g_brush_level_off : g_brush_accent;
+                    HPEN pen = CreatePen(PS_SOLID, 1, COLOR_APP_PANEL_BORDER);
+                    HPEN old_pen = (HPEN)SelectObject(dis->hDC, pen);
+                    HBRUSH old_brush = (HBRUSH)SelectObject(dis->hDC, fill);
+                    HFONT old_font = (HFONT)SelectObject(dis->hDC, g_small_font);
+
+                    RoundRect(dis->hDC, rc.left, rc.top, rc.right, rc.bottom, BTN_CORNER_DIAMETER, BTN_CORNER_DIAMETER);
+                    SelectObject(dis->hDC, old_brush);
+                    SelectObject(dis->hDC, old_pen);
+                    DeleteObject(pen);
+                    /* The selected band stays readable while the buttons
+                     * are disabled (unit OFF / on CW) - white on the gray
+                     * fill, so you can still see which band it's on. */
+                    SetTextColor(dis->hDC, selected ? RGB(255, 255, 255) : COLOR_APP_MUTED);
+                    SetBkMode(dis->hDC, TRANSPARENT);
+                    GetWindowTextA(dis->hwndItem, text, sizeof(text));
+                    DrawTextA(dis->hDC, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    SelectObject(dis->hDC, old_font);
+                    return TRUE;
+                }
+
                 if (offset == IDC_CH_ON_OFFSET || offset == IDC_CH_OFF_OFFSET) {
                     const ChannelState *ch = channels_get(idx);
                     bool active = (offset == IDC_CH_ON_OFFSET) ? ch->output_on : !ch->output_on;
@@ -6767,6 +8109,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         fill = g_brush_accent;
                     } else if (dis->CtlID == IDC_CMD_CHANGE_ICON_BTN) {
                         fill = g_brush_level_medium; /* orange - distinct from the other 3 */
+                    } else if (dis->CtlID == IDC_SOUND_TOGGLE_BTN) {
+                        fill = g_sound_enabled ? g_brush_accent : g_brush_level_off; /* muted = gray */
                     } else if (dis->CtlID == IDC_RESET_TO_DEFAULT_BTN) {
                         /* Light gray + black text (below) instead of the
                          * dark COLOR_APP_MUTED every other "off/neutral"
@@ -6824,7 +8168,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     DeleteObject(white_pen);
                     rc.left += 22;
                 }
-                if (dis->CtlID == IDC_OPEN_LOG_BTN) {
+                if (dis->CtlID == IDC_OPEN_LOG_BTN || dis->CtlID == IDC_SAVE_REPORT_BTN) {
                     int icx = rc.left + 13;
                     int icy = (rc.top + rc.bottom) / 2;
                     HPEN white_pen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
@@ -6997,6 +8341,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
              * own comment. This is just the generic teardown. */
             KillTimer(hwnd, ID_POLL_TIMER);
             if (conn_is_connected(&g_conn)) {
+                g_expected_disconnect = true; /* closing the app - not a drop */
                 conn_disconnect(&g_conn);
             }
             if (sensor_is_connected(&g_sensor)) {
@@ -7047,6 +8392,19 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     (void)nCmdShow; /* always starts maximized instead - see SW_SHOWMAXIMIZED below */
 
     g_hinst = hInstance;
+
+    /* Only one copy at a time (ECM's single-instance guard) - a second
+     * copy would fight the first over the RS422 dongle, the .ini and the
+     * sensor CSV. The mutex is never closed: holding it until this
+     * process exits is the lock. */
+    {
+        HANDLE instance_mutex = CreateMutexA(NULL, FALSE, "ECMController_SingleInstance");
+        if (instance_mutex != NULL && GetLastError() == ERROR_ALREADY_EXISTS) {
+            MessageBoxA(NULL, "ECM Controller is already running.", "Instance Running", MB_OK | MB_ICONWARNING);
+            CloseHandle(instance_mutex);
+            return 0;
+        }
+    }
 
     /* g_light_mode defaults false (dark) - the real "which theme did the
      * user last pick" answer isn't known until load_settings() reads
