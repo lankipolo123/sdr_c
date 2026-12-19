@@ -173,6 +173,92 @@ picking this back up:
   use `xdotool windowsize <hwnd> <w> <h>` to simulate a resized window.
 - PIL/Pillow is often not installed after a reset - use `convert`
   (imagemagick) for cropping screenshots instead of assuming Python has PIL.
+- **Run wine with a scrubbed environment** (`env -i HOME=/root PATH=/usr/bin:/bin
+  DISPLAY=:99 WINEPREFIX=... /usr/lib/wine/wine64 ...`): in the Claude cloud
+  sandbox some inherited variable makes wine abort with `free(): invalid
+  pointer` before it even starts (seen 2026-12-19).
+- **Test harness (test-only, never shipped) - `tests/`:**
+  - `tests/wine_run.sh OUTDIR [present] [send_code] [password] [nopw]` builds
+    the app with the documented command plus `tests/fake_transit.c` as
+    `OUTDIR/dll/Transit.dll` and starts it under Wine on `:99`. The fake DLL
+    has the real exports; `OUTDIR/fake_transit.ini` scripts it live
+    (`present=0` = unplug the rack, `send_code=-2` = DLL refuses frames,
+    `password=` = what ValidateDllPassword accepts; `nopw` builds it without
+    that export) and every token sent lands in `OUTDIR/fake_transit_sent.log`
+    - `python3 tests/decode_sent.py OUTDIR/fake_transit_sent.log` turns that
+    back into frames (unit/mode/freq/bw/power).
+  - `tests/fake_sensor_feed.c` publishes made-up BAY 1-4 temperatures through
+    the background service's shared memory (reads `fake_temps.ini` in its
+    working dir) - drives AVG TEMP, its status tiers and the kill switch
+    with no sensors. Build line is in its header comment.
+  - The app window has no title bar under Wine; move/size it with xdotool
+    (`windowmove $W 0 0; windowsize $W 1900 1060`) BEFORE clicking at
+    screen coordinates. Typing a path with `:` into a file picker can leave
+    Shift stuck - `xdotool keyup Shift_L Shift_R` afterwards.
+  - The NSIS installer is 32-bit and this wine64 prefix can't run it; check
+    it with `7z x ECM_Controller_Setup.exe` and run the unpacked exe instead.
+
+## ECM Management System features (added 2026-12-19, branch claude/ecm-features)
+
+Ported from the company's newer "ECM Management System" app (Python/PyQt,
+reverse-engineered) at the user's request - same features sdr_app got in
+its PRs #153-#162. One commit per feature:
+
+- **Mode dropdown + Set on every card is back** (removed 2026-09-25 for the
+  PRN-only build; the user asked for it back), with ECM's names PRN Mode
+  1/2/3 + CW (`proto_mode_label()`; `proto_mode_name()` stays the long
+  description). **PRN Mode 2/3 and CW need Transit.dll's password on every
+  apply** (`request_mode_password()`, IDD_MODE_PASSWORD) - wrong password
+  keeps the prompt open and logs "SECURITY ALERT"; Bulk Set and Load Config
+  ask once per batch. Modes are saved in Save Config / the last-state record.
+- **FL/UL/DL band buttons** on Units 1,2,3,5,6,7 (FL/T1/T2 on Unit 7 - an
+  inference, ECM never says which channel its T1/T2 labels are for). UL/DL
+  frames are byte-identical to ECM's DLL table (`SPLIT_BAND_MHZ` in
+  channels.c); UL/DL force High and lock the gauge; CW drops back to FL in
+  the same frame.
+- **TX LINK strip** (last 40 sends, green = SendCommandToSDR >= 0) + ECM's
+  -1/-2/-3 wording in the log; `conn_send()` now keeps the result code.
+- **Uptime History** (last 5 ON sessions per unit, `History1..5` in the .ini),
+  **Save Report** (CSV), **temperature status tiers** under AVG TEMP,
+  **alert sounds** (ECM's wavs embedded as WAVE resources, `-lwinmm`) +
+  **Sound: On/Off**, **hardware-drop alarm** (modeless box, status-only
+  reconnect), **single-instance mutex**, **editable company name** (click the
+  wordmark; `[Branding] CompanyName`).
+- `channels.c` frames are now built from the *queued* state
+  (`channel_effective_mode/band/level()`), fixing a real bug where a level
+  change right after a mode change re-sent the old mode.
+
+### What ECM's Transit.dll actually does (decompiled 2026-12-19, Ghidra)
+
+ECM's build (linker date 2026-12-01, 79,872 bytes, exports the 5 core
+functions + ValidateDllPassword + 4 temperature ones; no GetDllPassword):
+- `AutoConnectSDR`: tries `\\.\COM1`..`COM60` at 115200 8N1, writes the
+  7-byte hello `7E 7E BF FF 00 0A 0D`, keeps the port open if the answer
+  starts `7E 7E BF FF`. `CheckConnection` re-sends the hello; no answer =
+  closes, "DisConnected".
+- `CommandTokens` only maps 0-3 (`00`/`0`->`X#0`, `01`->`X#A`, `02`->`X#B`,
+  `03`->`X#C`), everything else `??`. It sends nothing.
+- `SendCommandToSDR` parses space-separated words (named commands like
+  `X#UL1`, `X#1F`, or 2-digit hex) and writes the bytes. Its channel/
+  frequency check only runs when a whole frame (`X#B` + address + ...) is
+  passed in ONE call - **this app sends one byte per call, so that check
+  never applies here** (the app's fixed buttons are what keep it safe).
+- `ValidateDllPassword(const char*)` hashes the text (bcrypt) and returns
+  1/0 - it does NOT need the rack connected (the old "flat 0 while
+  disconnected" guess in transit_dll.h was wrong; it was just a wrong
+  password).
+- The SetupDi calls (disable/enable a "CH340"/"USB-SERIAL" adapter) run
+  only when `StartBackgroundTempPolling` starts - this app never calls it.
+- No network, no file/registry access.
+
+### Known, not fixed (needs the user's call)
+
+- At ~1920px wide the Summary's Highest Temp Today block (560px, clamped
+  off the Mode icon) overlaps the AVG TEMP block's right side and cuts its
+  number (also in the build before these changes). The AVG TEMP status word
+  is left-aligned to stay clear of it.
+- The release installer built 2026-12-19 bundles **ECM's** Transit.dll
+  (above), not the user's own 2026-09 build - confirm with the user.
 
 ## Working efficiently (read this first if tokens/time are tight)
 
