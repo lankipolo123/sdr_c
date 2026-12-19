@@ -54,6 +54,18 @@ END
  * app's own established precedent for occasional secondary windows
  * (see log_view_wnd_proc()'s own comment) rather than a themed custom
  * paint job. */
+IDD_MODE_PASSWORD DIALOGEX 0, 0, 220, 96
+STYLE DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Security Authorization Required"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT           "", IDC_MODE_PW_PROMPT, 7, 7, 206, 18
+    EDITTEXT        IDC_MODE_PW_EDIT, 7, 28, 206, 14, ES_PASSWORD | ES_AUTOHSCROLL
+    LTEXT           "", IDC_MODE_PW_ERROR, 7, 46, 206, 10
+    DEFPUSHBUTTON   "Unlock", IDOK, 109, 74, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 163, 74, 50, 14
+END
+
 IDD_CLOSE_CONFIRM DIALOGEX 0, 0, 260, 104
 STYLE DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Terminate ECM Controller"

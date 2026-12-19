@@ -44,6 +44,7 @@ static SendRequest g_inflight_req;
  * comment). */
 static int g_last_queued_output[MAX_CHANNELS]; /* -1 unknown, 0 off, 1 on */
 static int g_last_queued_level[MAX_CHANNELS];  /* -1 unknown, else LEVEL_* */
+static int g_last_queued_mode[MAX_CHANNELS];   /* -1 none queued, else PROTO_MODE_* */
 
 void channels_init(Connection *conn) {
     int i;
@@ -63,7 +64,15 @@ void channels_init(Connection *conn) {
         lstrcpynA(g_channels[i].last_command, "-", (int)sizeof(g_channels[i].last_command));
         g_last_queued_output[i] = -1;
         g_last_queued_level[i] = -1;
+        g_last_queued_mode[i] = -1;
     }
+}
+
+uint8_t channel_effective_mode(int index) {
+    if (g_last_queued_mode[index] >= 0) {
+        return (uint8_t)g_last_queued_mode[index];
+    }
+    return g_channels[index].mode;
 }
 
 /* Restores a saved mode/level/output_on from the .ini directly into
@@ -226,7 +235,7 @@ void channel_set_level(int index, int level) {
         g_last_queued_output[index] = 1;
     }
 
-    proto_build_signal_control(&frame, ch->address, ch->mode,
+    proto_build_signal_control(&frame, ch->address, channel_effective_mode(index),
                                 (uint16_t)channel_freq_mhz(index), (uint16_t)channel_bandwidth_mhz(index), power_db);
     wsprintfA(label, "Level -> %d", level);
     enqueue(index, &frame, label, true, true, true, level, false, 0);
@@ -236,17 +245,24 @@ void channel_set_level(int index, int level) {
 
 void channel_set_mode(int index, uint8_t mode) {
     ChannelState *ch = &g_channels[index];
-    int level = (ch->level != LEVEL_OFF) ? ch->level : ch->last_level;
+    /* The level this channel will be at once its queue drains (a level
+     * change still waiting to go out included), not ch->level, which
+     * only updates after a send settles - same reasoning as
+     * channel_effective_mode(). */
+    int level = (g_last_queued_level[index] > LEVEL_OFF) ? g_last_queued_level[index]
+              : (ch->level != LEVEL_OFF) ? ch->level : ch->last_level;
     int power_db = channel_level_power_db(level);
     ProtoFrame frame;
     char label[48];
-    const char *mode_name;
 
+    if (mode >= PROTO_MODE_COUNT) {
+        return;
+    }
     proto_build_signal_control(&frame, ch->address, mode,
                                 (uint16_t)channel_freq_mhz(index), (uint16_t)channel_bandwidth_mhz(index), power_db);
-    mode_name = proto_mode_name(mode);
-    wsprintfA(label, "Mode -> %s", mode_name ? mode_name : "?");
+    wsprintfA(label, "Mode -> %s (%s)", proto_mode_label(mode), proto_mode_name(mode));
     enqueue(index, &frame, label, false, false, false, 0, true, mode);
+    g_last_queued_mode[index] = mode;
 }
 
 void channels_poll(void) {

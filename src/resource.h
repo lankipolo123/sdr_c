@@ -109,6 +109,15 @@
 #define IDD_CLOSE_CONFIRM           1081
 #define IDC_CLOSE_KEEP_RUNNING_BTN  1082
 
+/* ECM's password prompt for PRN Mode 2/3 and CW (every mode but PRN
+ * Mode 1) - checked by Transit.dll itself (ValidateDllPassword, or the
+ * older build's GetDllPassword). Plain native dialog, same as
+ * IDD_CLOSE_CONFIRM. See request_mode_password() in main.c. */
+#define IDD_MODE_PASSWORD           1083
+#define IDC_MODE_PW_PROMPT          1084
+#define IDC_MODE_PW_EDIT            1085
+#define IDC_MODE_PW_ERROR           1086
+
 #define IDC_LOG_LISTBOX      1020
 #define IDC_LOG_CLEAR_BTN    1021
 /* Opens a bigger, dedicated popup window showing the whole log as one

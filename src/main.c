@@ -599,12 +599,13 @@ static HWND g_log_header_lbl;
 static HWND g_card_panel[MAX_CHANNELS];
 static HWND g_card_icon[MAX_CHANNELS];
 static HWND g_card_header[MAX_CHANNELS];
-static HWND g_card_mode_lbl[MAX_CHANNELS]; /* fixed "Pseudo Random Noise" label
-                                              * in each card's old mode-combo
-                                              * slot - every channel runs the
-                                              * same mode now, so this is just
-                                              * a static indicator, not a live
-                                              * combo/Set readout anymore */
+/* Each channel's mode dropdown's readonly-theming overlay windows (see
+ * make_combo_readonly_ex) - separate sibling windows, not children of
+ * the combo, so they have to be moved (position_channel_card()) and
+ * repainted (ui_invalidate_card()) alongside it explicitly. The
+ * dropdown itself is back (ECM's PRN Mode 1/2/3 + CW, direct request),
+ * replacing the fixed "Pseudo Random Noise" label it gave way to. */
+static HWND g_card_combo_overlays[MAX_CHANNELS][5];
 static HWND g_sensor_heatmap;
 static bool g_layout_ready; /* true once build_controls() has run - WM_SIZE
                               * fires during window creation, before that */
@@ -823,6 +824,26 @@ static void make_combo_readonly_ex(HWND combo, HWND overlays_out[5]) {
 
 static void make_combo_readonly(HWND combo) {
     make_combo_readonly_ex(combo, NULL);
+}
+
+/* Moves a readonly combo's 5 overlays (from make_combo_readonly_ex) onto
+ * the combo's CURRENT rect - they're separate sibling windows, so moving
+ * the combo leaves them behind. Re-derived from the combo's own
+ * post-move GetWindowRect (its closed height is whatever the font
+ * renders, not a fixed number), same math as make_combo_readonly_ex. */
+static void place_combo_overlays(HWND parent, HWND combo, HWND overlays[5]) {
+    RECT crc;
+    int cw, ch, arrow_w;
+    GetWindowRect(combo, &crc);
+    MapWindowPoints(HWND_DESKTOP, parent, (POINT *)&crc, 2);
+    cw = crc.right - crc.left;
+    ch = crc.bottom - crc.top;
+    arrow_w = GetSystemMetrics(SM_CXVSCROLL) + ARROW_OVERLAY_PAD_PX;
+    if (overlays[0]) MoveWindow(overlays[0], crc.right - arrow_w, crc.top, arrow_w, ch, FALSE);
+    if (overlays[1]) MoveWindow(overlays[1], crc.left, crc.top, cw, COMBO_BORDER_PX, FALSE);
+    if (overlays[2]) MoveWindow(overlays[2], crc.left, crc.bottom - COMBO_BORDER_PX, cw, COMBO_BORDER_PX, FALSE);
+    if (overlays[3]) MoveWindow(overlays[3], crc.left, crc.top, COMBO_BORDER_PX, ch, FALSE);
+    if (overlays[4]) MoveWindow(overlays[4], crc.right - COMBO_BORDER_PX, crc.top, COMBO_BORDER_PX, ch, FALSE);
 }
 
 /* Forward declaration - defined further down, but panel_subclass_proc
@@ -3305,6 +3326,8 @@ static void on_unit_kill_reset(int idx) {
 
 /* ---- channel card UI ---- */
 
+static int channel_mode_id(int idx)       { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_MODE_OFFSET; }
+static int channel_set_id(int idx)        { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_SET_OFFSET; }
 static int channel_on_id(int idx)         { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_ON_OFFSET; }
 static int channel_off_id(int idx)        { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_OFF_OFFSET; }
 static int channel_select_id(int idx)     { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_SELECT_OFFSET; }
@@ -3316,6 +3339,132 @@ static int channel_lbl_low_id(int idx)    { return IDC_CH_BASE + idx * IDC_CH_ST
 static int channel_lbl_off_id(int idx)    { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_LBL_OFF_OFFSET; }
 static int channel_uptime_id(int idx)     { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_UPTIME_OFFSET; }
 static int channel_freq_lbl_id(int idx)   { return IDC_CH_BASE + idx * IDC_CH_STRIDE + IDC_CH_FREQ_OFFSET; }
+
+/* Points a card's mode dropdown back at what the channel is (or is about
+ * to be) running - after Reset to Default/Load Config change it, or when
+ * a Set is cancelled/refused and the uncommitted pick has to be undone. */
+static void ui_sync_mode_combo(int idx) {
+    SendDlgItemMessageA(g_hwnd, channel_mode_id(idx), CB_SETCURSEL, (WPARAM)channel_effective_mode(idx), 0);
+}
+
+/* ---- ECM's mode password (PRN Mode 2/3 and CW) ----
+ * Checked by Transit.dll itself, never anything this app stores: the
+ * current builds export ValidateDllPassword(const char *) -> 1 if right
+ * (decoded from ECM's 2026-12-01 build - it hashes the text and compares,
+ * and does NOT need the rack connected); the older 2026-09 build only had
+ * GetDllPassword() (returns the password to compare locally). Asked on
+ * every protected apply, like ECM - a wrong password keeps the prompt
+ * open and logs ECM's SECURITY ALERT line. */
+static struct {
+    uint8_t mode;
+    const char *target; /* "Unit 3" / "4 selected units" - for the prompt and log */
+} g_mode_pw_req;
+
+static bool mode_password_is_valid(const char *password) {
+    if (g_conn.dll.validate_dll_password != NULL) {
+        /* Only the low byte: the DLL returns a C++ bool. */
+        return (g_conn.dll.validate_dll_password(password) & 0xFF) != 0;
+    }
+    if (g_conn.dll.get_dll_password != NULL) {
+        const char *real = g_conn.dll.get_dll_password();
+        return real != NULL && real[0] != '\0' && lstrcmpA(password, real) == 0;
+    }
+    return false;
+}
+
+static INT_PTR CALLBACK mode_password_dlg_proc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_INITDIALOG: {
+            char prompt[128];
+            (void)lParam;
+            wsprintfA(prompt, "Enter the password to apply %s to %s:",
+                      proto_mode_label(g_mode_pw_req.mode), g_mode_pw_req.target);
+            SetDlgItemTextA(dlg, IDC_MODE_PW_PROMPT, prompt);
+            SendDlgItemMessageA(dlg, IDC_MODE_PW_EDIT, EM_LIMITTEXT, 63, 0);
+            return TRUE; /* focus the first tab stop - the password box */
+        }
+        case WM_CTLCOLORSTATIC:
+            if ((HWND)lParam == GetDlgItem(dlg, IDC_MODE_PW_ERROR)) {
+                SetTextColor((HDC)wParam, RGB(200, 0, 0));
+                SetBkMode((HDC)wParam, TRANSPARENT);
+                return (INT_PTR)GetSysColorBrush(COLOR_3DFACE);
+            }
+            break;
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDOK) {
+                char password[64];
+                char alert[128];
+                bool ok;
+                GetDlgItemTextA(dlg, IDC_MODE_PW_EDIT, password, sizeof(password));
+                ok = mode_password_is_valid(password);
+                SecureZeroMemory(password, sizeof(password));
+                if (ok) {
+                    EndDialog(dlg, IDOK);
+                    return TRUE;
+                }
+                wsprintfA(alert, "SECURITY ALERT: Access Denied - wrong password for %s %s",
+                          g_mode_pw_req.target, proto_mode_label(g_mode_pw_req.mode));
+                log_add_status_change(alert);
+                SetDlgItemTextA(dlg, IDC_MODE_PW_ERROR, "Wrong password - try again.");
+                SetDlgItemTextA(dlg, IDC_MODE_PW_EDIT, "");
+                SetFocus(GetDlgItem(dlg, IDC_MODE_PW_EDIT));
+                return TRUE;
+            }
+            if (LOWORD(wParam) == IDCANCEL) {
+                EndDialog(dlg, IDCANCEL);
+                return TRUE;
+            }
+            break;
+        default:
+            break;
+    }
+    return FALSE;
+}
+
+/* true = the right password was entered for `mode` (callers only ask for
+ * proto_mode_needs_password() modes). Logs the outcome either way. */
+static bool request_mode_password(HWND hwnd, uint8_t mode, const char *target) {
+    char line[128];
+    if (!transit_dll_is_loaded(&g_conn.dll) ||
+        (g_conn.dll.validate_dll_password == NULL && g_conn.dll.get_dll_password == NULL)) {
+        wsprintfA(line, "%s needs Transit.dll's password check - this Transit.dll doesn't have one.",
+                  proto_mode_label(mode));
+        ui_show_warning(line);
+        return false;
+    }
+    g_mode_pw_req.mode = mode;
+    g_mode_pw_req.target = target;
+    if (DialogBoxParamA(GetModuleHandle(NULL), MAKEINTRESOURCE(IDD_MODE_PASSWORD), hwnd,
+                        mode_password_dlg_proc, 0) != IDOK) {
+        wsprintfA(line, "%s: %s not applied (no authorization)", target, proto_mode_label(mode));
+        log_add_status_change(line);
+        return false;
+    }
+    wsprintfA(line, "%s: %s authorized", target, proto_mode_label(mode));
+    log_add_status_change(line);
+    return true;
+}
+
+/* A card's Set button: applies the dropdown's pick. Nothing is sent for
+ * the mode the channel is already on; a tripped channel can't be re-armed
+ * from here (same rule as ON); PRN Mode 2/3 and CW need the password. */
+static void on_channel_set_mode_clicked(HWND hwnd, int idx) {
+    int sel = (int)SendDlgItemMessageA(hwnd, channel_mode_id(idx), CB_GETCURSEL, 0, 0);
+    char target[16];
+    if (sel < 0 || sel >= PROTO_MODE_COUNT || g_kill_switch_tripped[idx]) {
+        ui_sync_mode_combo(idx);
+        return;
+    }
+    if ((uint8_t)sel == channel_effective_mode(idx)) {
+        return;
+    }
+    wsprintfA(target, "Unit %d", idx + 1);
+    if (proto_mode_needs_password((uint8_t)sel) && !request_mode_password(hwnd, (uint8_t)sel, target)) {
+        ui_sync_mode_combo(idx);
+        return;
+    }
+    channel_set_mode(idx, (uint8_t)sel);
+}
 
 
 /* Invalidates a card's background panel AND every one of its own
@@ -3334,7 +3483,16 @@ static void ui_invalidate_card(int index) {
     InvalidateRect(GetDlgItem(g_hwnd, channel_select_id(index)), NULL, FALSE);
     InvalidateRect(g_card_icon[index], NULL, FALSE);
     InvalidateRect(g_card_header[index], NULL, FALSE);
-    InvalidateRect(g_card_mode_lbl[index], NULL, FALSE);
+    {
+        int oi;
+        InvalidateRect(GetDlgItem(g_hwnd, channel_mode_id(index)), NULL, FALSE);
+        for (oi = 0; oi < 5; oi++) {
+            if (g_card_combo_overlays[index][oi]) {
+                InvalidateRect(g_card_combo_overlays[index][oi], NULL, FALSE);
+            }
+        }
+        InvalidateRect(GetDlgItem(g_hwnd, channel_set_id(index)), NULL, FALSE);
+    }
     InvalidateRect(GetDlgItem(g_hwnd, channel_on_id(index)), NULL, FALSE);
     InvalidateRect(GetDlgItem(g_hwnd, channel_off_id(index)), NULL, FALSE);
     InvalidateRect(GetDlgItem(g_hwnd, channel_status_id(index)), NULL, FALSE);
@@ -3434,7 +3592,14 @@ static void set_channel_controls_enabled(bool enabled) {
         HWND on_btn = GetDlgItem(g_hwnd, channel_on_id(i));
         HWND off_btn = GetDlgItem(g_hwnd, channel_off_id(i));
         HWND gauge = GetDlgItem(g_hwnd, channel_track_id(i));
+        HWND set_btn = GetDlgItem(g_hwnd, channel_set_id(i));
 
+        /* The mode dropdown itself stays enabled: picking a mode is
+         * local until Set is clicked, and a disabled native COMBOBOX
+         * drops out of the dark theme (white/gray system look). Set is
+         * custom-painted, so it can follow the link like ON/OFF. */
+        EnableWindow(set_btn, enabled);
+        InvalidateRect(set_btn, NULL, FALSE);
         EnableWindow(on_btn, enabled);
         EnableWindow(off_btn, enabled);
         EnableWindow(gauge, enabled);
@@ -3644,6 +3809,7 @@ static void on_reset_to_default_clicked(void) {
     int skipped = 0;
     for (i = 0; i < MAX_CHANNELS; i++) {
         channel_set_mode(i, PROTO_MODE_WHITE_NOISE);
+        ui_sync_mode_combo(i);
         if (!g_kill_switch_tripped[i]) {
             channel_turn_output_on(i);
         } else {
@@ -4080,15 +4246,24 @@ static void add_channel_card(HWND hwnd, int index) {
     g_card_icon[index] = add_header_icon(hwnd, x + 8, y + 6, ICON_WAVE);
     wsprintfA(header, "Unit %d", index + 1);
     g_card_header[index] = add_header(hwnd, header, x + 26, y + 6, 58, 16);
-    /* Fixed mode indicator - every channel is Pseudo Random Noise only
-     * now (direct decision, removing the per-channel Mode combo/Set
-     * button entirely, see the revision that removed them). Moved into
-     * the combo's old slot (x+8,y+24) instead of the cramped truncated
-     * spot next to the header it used to occupy while hidden - no
-     * longer needs SS_ENDELLIPSIS/hiding since there's nothing below it
-     * to be redundant with anymore. */
-    g_card_mode_lbl[index] = add_ctrl(hwnd, "STATIC", proto_mode_name(PROTO_MODE_WHITE_NOISE),
-                                        SS_LEFT | SS_NOPREFIX, x + 8, y + 24, 134, 16, 0);
+    /* Mode dropdown + Set - ECM Management System's four modes under
+     * its own names (PRN Mode 1/2/3, CW). Picking a mode is local until
+     * Set is clicked (this app's original pattern, see the README); PRN
+     * Mode 2/3 and CW then ask for Transit.dll's password first, like
+     * ECM (request_mode_password()). Same slot and sizes the dropdown
+     * had before it was removed for a PRN-only build. */
+    {
+        HWND mode_combo = add_ctrl(hwnd, "COMBOBOX", NULL, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP,
+                                    x + 8, y + 24, 98, 100, channel_mode_id(index));
+        int mi;
+        for (mi = 0; mi < PROTO_MODE_COUNT; mi++) {
+            SendMessageA(mode_combo, CB_ADDSTRING, 0, (LPARAM)proto_mode_label((uint8_t)mi));
+        }
+        SendMessageA(mode_combo, CB_SETCURSEL, PROTO_MODE_WHITE_NOISE, 0);
+        make_combo_readonly_ex(mode_combo, g_card_combo_overlays[index]);
+        add_ctrl(hwnd, "BUTTON", "Set", BS_OWNERDRAW | WS_TABSTOP,
+                 x + 110, y + 24, 32, 21, channel_set_id(index));
+    }
 
     add_ctrl(hwnd, "BUTTON", "ON", BS_OWNERDRAW | WS_TABSTOP,
              x + 8, y + 47, 60, 21, channel_on_id(index));
@@ -5576,7 +5751,9 @@ static void position_channel_card(HWND hwnd, int index, int x, int y, int card_w
     PLACE(GetDlgItem(hwnd, channel_select_id(index)), x + card_w - SX(24), y + SY(6), 16, 16);
     PLACE(g_card_icon[index], x + SX(8), y + SY(6), 14, 14);
     PLACE(g_card_header[index], x + SX(26), y + SY(6), SX(58), SY(16));
-    PLACE(g_card_mode_lbl[index], x + SX(8), y + SY(24), SX(134), SY(16));
+    PLACE(GetDlgItem(hwnd, channel_mode_id(index)), x + SX(8), y + SY(24), SX(98), 100);
+    place_combo_overlays(hwnd, GetDlgItem(hwnd, channel_mode_id(index)), g_card_combo_overlays[index]);
+    PLACE(GetDlgItem(hwnd, channel_set_id(index)), x + SX(110), y + SY(24), SX(32), SY(21));
 
     PLACE(GetDlgItem(hwnd, channel_on_id(index)), x + SX(8), y + SY(47), SX(60), SY(21));
     PLACE(GetDlgItem(hwnd, channel_off_id(index)), x + SX(72), y + SY(47), SX(60), SY(21));
@@ -6365,7 +6542,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                      * kill switch can't be trivially defeated by just
                      * clicking a channel back on before acknowledging it -
                      * that's the whole point of "manual reset only". */
-                    if (offset == IDC_CH_ON_OFFSET && code == BN_CLICKED) {
+                    if (offset == IDC_CH_SET_OFFSET && code == BN_CLICKED) {
+                        on_channel_set_mode_clicked(hwnd, idx);
+                    } else if (offset == IDC_CH_ON_OFFSET && code == BN_CLICKED) {
                         if (!g_kill_switch_tripped[idx]) {
                             channel_turn_output_on(idx);
                         }

@@ -61,6 +61,12 @@ void channel_turn_output_on(int index);
 void channel_turn_output_off(int index);
 void channel_set_level(int index, int level); /* LEVEL_OFF turns output off */
 void channel_set_mode(int index, uint8_t mode);
+/* The mode the channel will be running once everything already queued
+ * for it has gone out - the last mode queued, else the applied one.
+ * Every new frame is built with this (not ch->mode, which only updates
+ * after a send settles), so a level change made right after a mode
+ * change can't re-send the old mode. The dropdowns show this too. */
+uint8_t channel_effective_mode(int index);
 
 /* The actual dBm value a level commands (LOW=-12, MEDIUM=-6, HIGH=0) -
  * exposed for UI code that needs to show the real, accurate commanded
