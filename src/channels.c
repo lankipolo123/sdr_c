@@ -372,6 +372,16 @@ bool channel_effective_output_on(int index) {
     return g_channels[index].output_on;
 }
 
+int channel_effective_level(int index) {
+    if (!channel_effective_output_on(index)) {
+        return LEVEL_OFF;
+    }
+    if (g_last_queued_level[index] > LEVEL_OFF) {
+        return g_last_queued_level[index];
+    }
+    return g_channels[index].output_on ? g_channels[index].level : g_channels[index].last_level;
+}
+
 bool channel_set_band(int index, uint8_t band) {
     ChannelState *ch = &g_channels[index];
     ProtoFrame frame;

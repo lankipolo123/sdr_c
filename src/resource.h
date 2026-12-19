@@ -133,6 +133,14 @@
  * on_save_report_clicked() in main.c. */
 #define IDC_SAVE_REPORT_BTN         1091
 
+/* ECM's alert sounds - its own alarm/normal.wav, high.wav and error.wav,
+ * embedded as WAVE resources (app.rc) and played with PlaySound - and
+ * the Sound: On/Off toggle under Highest Temps. See play_sound(). */
+#define IDC_SOUND_TOGGLE_BTN        1092
+#define IDW_SOUND_NORMAL            3001
+#define IDW_SOUND_HIGH              3002
+#define IDW_SOUND_ERROR             3003
+
 #define IDC_LOG_LISTBOX      1020
 #define IDC_LOG_CLEAR_BTN    1021
 /* Opens a bigger, dedicated popup window showing the whole log as one

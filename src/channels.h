@@ -93,6 +93,10 @@ uint8_t channel_effective_band(int index);
 /* true while the channel is (or is about to be) transmitting - what the
  * band buttons need, ECM only offers UL/DL on a channel that's ON. */
 bool channel_effective_output_on(int index);
+/* The level the channel will be at once its queue drains (LEVEL_OFF when
+ * it's about to be off) - lets UI code tell a real change from a repeat
+ * (e.g. the gauge firing on every mouse-move of a drag). */
+int channel_effective_level(int index);
 /* Switches band. UL/DL: only on a channel that has them, is ON, and runs
  * a PRN mode (never CW) - like ECM, they always run at High, so the level
  * is forced to High in the same frame. FL: always allowed. Returns false

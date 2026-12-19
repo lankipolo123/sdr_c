@@ -1662,6 +1662,28 @@ static void alpha_fill_rect(HDC hdc, RECT r, COLORREF color, BYTE alpha) {
  * like the glyphs, then gradient_fill_rect paints through it - the
  * same building block SetTextColor can't do (GDI text is always a
  * single flat color otherwise). */
+/* ECM's temperature status tiers - see update_temp_status(). */
+static const char *const TEMP_TIER_NAMES[5] = { "OPTIMAL", "NORMAL", "LOW ALERT", "WARNING", "CRITICAL" };
+
+static int temp_tier_for(float avg_c) {
+    if (avg_c >= 40.0f) return 4;
+    if (avg_c >= 35.0f) return 3;
+    if (avg_c >= 32.0f) return 2;
+    if (avg_c >= 28.0f) return 1;
+    return 0;
+}
+
+static COLORREF temp_tier_color(int tier) {
+    switch (tier) {
+        case 4: return RGB(0xEF, 0x44, 0x44);
+        case 3: return RGB(0xF9, 0x73, 0x16);
+        case 2: return RGB(0xF5, 0x9E, 0x0B);
+        case 1: return RGB(0x10, 0xB9, 0x81);
+        case 0: return RGB(0x38, 0xBD, 0xF8);
+        default: return COLOR_APP_MUTED;
+    }
+}
+
 static LRESULT CALLBACK avg_temp_block_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_ERASEBKGND) {
         return 1;
@@ -1677,6 +1699,7 @@ static LRESULT CALLBACK avg_temp_block_subclass_proc(HWND hwnd, UINT msg, WPARAM
         HFONT old_font;
         SIZE text_size;
         int text_x, text_y;
+        int tier_top = 0;
         HRGN text_rgn;
 
         hdc = BeginPaint(hwnd, &ps);
@@ -1693,7 +1716,24 @@ static LRESULT CALLBACK avg_temp_block_subclass_proc(HWND hwnd, UINT msg, WPARAM
             text_len = lstrlenA(text);
             GetTextExtentPoint32A(hdc, text, text_len, &text_size);
             text_x = rc.left + ((rc.right - rc.left) - text_size.cx) / 2;
-            text_y = rc.top + ((rc.bottom - rc.top) - text_size.cy) / 2;
+            /* Centre the digits and ECM's status word under them as one
+             * block - by the digits' real height (ascent minus internal
+             * leading), not the huge font's cell, which has a lot of
+             * empty space below the baseline that pushed the word off
+             * the bottom. */
+            {
+                TEXTMETRICA tm;
+                SIZE tier_size;
+                int cap_h, block_h;
+                GetTextMetricsA(hdc, &tm);
+                SelectObject(hdc, g_header_font);
+                GetTextExtentPoint32A(hdc, "CRITICAL", 8, &tier_size);
+                SelectObject(hdc, g_huge_font);
+                cap_h = tm.tmAscent - tm.tmInternalLeading;
+                block_h = cap_h + 10 + tier_size.cy;
+                text_y = rc.top + ((rc.bottom - rc.top) - block_h) / 2 - tm.tmInternalLeading;
+                tier_top = text_y + tm.tmAscent + 10;
+            }
 
             SetBkMode(hdc, TRANSPARENT);
             BeginPath(hdc);
@@ -1705,6 +1745,20 @@ static LRESULT CALLBACK avg_temp_block_subclass_proc(HWND hwnd, UINT msg, WPARAM
                 gradient_fill_rect(hdc, rc, vivid_thermal_color(0.0f), vivid_thermal_color(1.0f), false);
                 SelectClipRgn(hdc, NULL);
                 DeleteObject(text_rgn);
+            }
+            /* ECM's status word under the number, in its tier color. */
+            {
+                int tier = temp_tier_for(avg_c);
+                RECT tier_rc = rc;
+                tier_rc.top = tier_top;
+                /* Left-aligned under the number's first digit, not
+                 * centred: at ~1920px wide the Highest Temp Today block
+                 * overlaps this block's right part (an existing layout
+                 * clash, see relayout_for_size()) and would cut it off. */
+                tier_rc.left = text_x + 4;
+                SelectObject(hdc, g_header_font);
+                SetTextColor(hdc, temp_tier_color(tier));
+                DrawTextA(hdc, TEMP_TIER_NAMES[tier], -1, &tier_rc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
             }
         } else {
             /* Plain muted text at g_header_font (13pt, matches the "AVG
@@ -1723,6 +1777,11 @@ static LRESULT CALLBACK avg_temp_block_subclass_proc(HWND hwnd, UINT msg, WPARAM
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, COLOR_APP_MUTED);
             TextOutA(hdc, text_x, text_y, text, text_len);
+            {
+                RECT tier_rc = rc;
+                tier_rc.top = text_y + text_size.cy + 6;
+                DrawTextA(hdc, "NO DATA", -1, &tier_rc, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            }
         }
         SelectObject(hdc, old_font);
 
@@ -2320,6 +2379,23 @@ static void log_add_status_change(const char *message) {
     char tagged[144];
     wsprintfA(tagged, "[%s] %s", get_computer_name_cached(), message);
     log_add(tagged);
+}
+
+/* ---- ECM's alert sounds ----
+ * ECM Management System's own normal/high/error tones (embedded WAVE
+ * resources, see app.rc), played asynchronously - a newer sound cuts off
+ * one still playing, like ECM's single pygame channel. HIGH for anything
+ * that lands on High power, NORMAL for other changes, ERROR for refusals
+ * and alarms. Muted by the Sound: On/Off toggle ([Sound] Enabled). */
+enum { SOUND_NORMAL, SOUND_HIGH, SOUND_ERROR };
+static bool g_sound_enabled = true;
+
+static void play_sound(int which) {
+    int id = which == SOUND_HIGH ? IDW_SOUND_HIGH : which == SOUND_ERROR ? IDW_SOUND_ERROR : IDW_SOUND_NORMAL;
+    if (!g_sound_enabled) {
+        return;
+    }
+    PlaySoundA(MAKEINTRESOURCEA(id), g_hinst, SND_RESOURCE | SND_ASYNC | SND_NODEFAULT);
 }
 
 /* Forward declaration - defined below, needs log_add() to already
@@ -3460,6 +3536,7 @@ static void tx_on_result(int index, long code) {
             wsprintfA(line, "Unit %d: Command Failed: unknown error (%ld)", index + 1, code);
         }
         log_add_status_change(line);
+        play_sound(SOUND_ERROR);
     } else if (ok && g_tx_seen[index] && g_tx_last_code[index] < 0) {
         wsprintfA(line, "Unit %d: commands accepted again", index + 1);
         log_add_status_change(line);
@@ -3550,6 +3627,7 @@ static void on_band_clicked(int idx, int band) {
     }
     if (channel_set_band(idx, (uint8_t)band)) {
         ui_refresh_band_controls(idx);
+        play_sound(band == BAND_FULL ? SOUND_NORMAL : SOUND_HIGH);
     }
 }
 
@@ -3616,6 +3694,7 @@ static INT_PTR CALLBACK mode_password_dlg_proc(HWND dlg, UINT msg, WPARAM wParam
                 wsprintfA(alert, "SECURITY ALERT: Access Denied - wrong password for %s %s",
                           g_mode_pw_req.target, proto_mode_label(g_mode_pw_req.mode));
                 log_add_status_change(alert);
+                play_sound(SOUND_ERROR);
                 SetDlgItemTextA(dlg, IDC_MODE_PW_ERROR, "Wrong password - try again.");
                 SetDlgItemTextA(dlg, IDC_MODE_PW_EDIT, "");
                 SetFocus(GetDlgItem(dlg, IDC_MODE_PW_EDIT));
@@ -3649,6 +3728,7 @@ static bool request_mode_password(HWND hwnd, uint8_t mode, const char *target) {
                         mode_password_dlg_proc, 0) != IDOK) {
         wsprintfA(line, "%s: %s not applied (no authorization)", target, proto_mode_label(mode));
         log_add_status_change(line);
+        play_sound(SOUND_ERROR);
         return false;
     }
     wsprintfA(line, "%s: %s authorized", target, proto_mode_label(mode));
@@ -3664,6 +3744,9 @@ static void on_channel_set_mode_clicked(HWND hwnd, int idx) {
     char target[16];
     if (sel < 0 || sel >= PROTO_MODE_COUNT || g_kill_switch_tripped[idx]) {
         ui_sync_mode_combo(idx);
+        if (g_kill_switch_tripped[idx]) {
+            play_sound(SOUND_ERROR);
+        }
         return;
     }
     if ((uint8_t)sel == channel_effective_mode(idx)) {
@@ -3675,6 +3758,7 @@ static void on_channel_set_mode_clicked(HWND hwnd, int idx) {
         return;
     }
     channel_set_mode(idx, (uint8_t)sel);
+    play_sound(SOUND_NORMAL);
 }
 
 
@@ -3949,6 +4033,7 @@ static void bulk_select_row(int row) {
 
 static void bulk_turn_output_on(void) {
     int i;
+    play_sound(SOUND_NORMAL);
     for (i = 0; i < MAX_CHANNELS; i++) {
         if (g_channel_selected[i] && !g_kill_switch_tripped[i]) {
             channel_turn_output_on(i);
@@ -3958,6 +4043,7 @@ static void bulk_turn_output_on(void) {
 
 static void bulk_turn_output_off(void) {
     int i;
+    play_sound(SOUND_NORMAL);
     for (i = 0; i < MAX_CHANNELS; i++) {
         if (g_channel_selected[i]) {
             channel_turn_output_off(i);
@@ -4048,6 +4134,7 @@ static void on_reset_to_default_clicked(void) {
     } else {
         log_add_status_change("Reset to Default: every channel set to PRN Mode 1, Full band, ON");
     }
+    play_sound(SOUND_HIGH);
 }
 
 /* WM_CLOSE's "Turn Off and Close" choice (the 1st/default button on
@@ -4317,11 +4404,13 @@ static void bulk_apply_mode(HWND hwnd, uint8_t mode) {
         wsprintfA(line, "Bulk Set: %s to %d unit%s", proto_mode_label(mode), count, count == 1 ? "" : "s");
     }
     log_add_status_change(line);
+    play_sound(SOUND_NORMAL);
 }
 
 static void bulk_apply_level(int level) {
     int i;
     int band_locked = 0;
+    play_sound(level == LEVEL_HIGH ? SOUND_HIGH : SOUND_NORMAL);
     for (i = 0; i < MAX_CHANNELS; i++) {
         if (!g_channel_selected[i]) continue;
         if (level == LEVEL_OFF) {
@@ -4407,7 +4496,11 @@ static void ch_gauge_apply_click(HWND hwnd, int y) {
     /* Off is always allowed even kill-switch-tripped - same reasoning
      * as the ON/OFF buttons and mode Set. */
     if (level == LEVEL_OFF || !g_kill_switch_tripped[idx]) {
+        bool changed = level != channel_effective_level(idx);
         channel_set_level(idx, level);
+        if (changed) { /* not on every mouse-move of a drag */
+            play_sound(level == LEVEL_HIGH ? SOUND_HIGH : SOUND_NORMAL);
+        }
     }
 }
 
@@ -5528,6 +5621,56 @@ static void on_save_report_clicked(HWND hwnd) {
     log_add_status_change("Save Report: system report written");
 }
 
+static void load_sound_setting(void) {
+    char path[MAX_PATH + 8];
+    get_ini_path(path);
+    g_sound_enabled = GetPrivateProfileIntA("Sound", "Enabled", 1, path) != 0;
+    SetDlgItemTextA(g_hwnd, IDC_SOUND_TOGGLE_BTN, g_sound_enabled ? "Sound: On" : "Sound: Off");
+}
+
+static void set_sound_enabled(bool enabled) {
+    char path[MAX_PATH + 8];
+    g_sound_enabled = enabled;
+    get_ini_path(path);
+    WritePrivateProfileStringA("Sound", "Enabled", enabled ? "1" : "0", path);
+    SetDlgItemTextA(g_hwnd, IDC_SOUND_TOGGLE_BTN, enabled ? "Sound: On" : "Sound: Off");
+    InvalidateRect(GetDlgItem(g_hwnd, IDC_SOUND_TOGGLE_BTN), NULL, FALSE);
+    log_add_status_change(enabled ? "Alert sounds on" : "Alert sounds muted");
+    play_sound(SOUND_NORMAL); /* no-op when muted */
+}
+
+/* ---- ECM's temperature status tiers (rack-wide average) ----
+ * >= 40 CRITICAL, >= 35 WARNING, >= 32 LOW ALERT, >= 28 NORMAL, else
+ * OPTIMAL - ECM's thresholds and colors (temp_tier_for()/
+ * temp_tier_color()). Shown under the AVG TEMP number; a change is
+ * logged, and rising into WARNING or CRITICAL sounds the error tone.
+ * Status only - the kill switch (KILL_SWITCH_THRESHOLD_C) is unchanged.
+ * -1 = no reading. */
+static int g_temp_tier = -1;
+
+static void update_temp_status(void) {
+    float avg_c;
+    bool has_avg = sensor_average_temperature(&g_sensor, &avg_c);
+    int tier = has_avg ? temp_tier_for(avg_c) : -1;
+    char line[80];
+    if (tier == g_temp_tier) {
+        return;
+    }
+    if (has_avg) {
+        int tenths = (int)(avg_c * 10.0f + (avg_c >= 0 ? 0.5f : -0.5f));
+        wsprintfA(line, "TEMP STATUS: %s (%s%d.%d C average)", TEMP_TIER_NAMES[tier],
+                  tenths < 0 ? "-" : "", abs(tenths) / 10, abs(tenths) % 10);
+    } else {
+        lstrcpyA(line, "TEMP STATUS: NO DATA");
+    }
+    log_add_status_change(line);
+    if (tier >= 3 && tier > g_temp_tier) {
+        play_sound(SOUND_ERROR);
+    }
+    g_temp_tier = tier;
+    InvalidateRect(g_avg_temp_block, NULL, FALSE);
+}
+
 /* Writes whatever's currently in the Sensor Port combo - called right
  * after a successful sensor_connect() (manual click or startup auto-
  * connect), not on close, so it's remembered even if the app never
@@ -6282,6 +6425,10 @@ static void build_controls(HWND hwnd) {
      * doesn't end until y=186 (HEADER_H=180, panel starts at y=6). */
     add_ctrl(hwnd, "BUTTON", "Highest Temps", BS_OWNERDRAW | WS_TABSTOP,
              1025 + AMBIENT_X_SHIFT, 110, 140, 24, IDC_HIGHEST_TEMP_LOG_BTN);
+    /* ECM's alert sounds on/off (mostly temperature/hardware alarms, so
+     * it lives under Highest Temps). Text set by load_sound_setting(). */
+    add_ctrl(hwnd, "BUTTON", "Sound: On", BS_OWNERDRAW | WS_TABSTOP,
+             1025 + AMBIENT_X_SHIFT, 140, 140, 24, IDC_SOUND_TOGGLE_BTN);
     /* Kill Switch status/trip/reset moved out into each card's own
      * status line. The Avg pill and the Command Panel (Close All/Open
      * All/Open Log/Icon/Reset to Default) both moved out too - the
@@ -6847,6 +6994,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             refresh_sensor_port_list();
             load_sensor_port();
             load_session_history();
+            load_sound_setting();
             load_custom_logo();
             apply_custom_app_icon(hwnd);
             load_branding_icon(hwnd);
@@ -7035,6 +7183,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 ui_refresh_sensor();
                 check_kill_switch();
+                update_temp_status();
 
                 /* Per-channel uptime accounting - every tick (cheap: just
                  * comparing output_on to last tick's value), so the
@@ -7225,6 +7374,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 DestroyMenu(menu);
                 return 0;
             }
+            if (id == IDC_SOUND_TOGGLE_BTN && code == BN_CLICKED) {
+                set_sound_enabled(!g_sound_enabled);
+                return 0;
+            }
             if (id == IDC_SAVE_REPORT_BTN && code == BN_CLICKED) {
                 on_save_report_clicked(hwnd);
                 return 0;
@@ -7338,9 +7491,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     } else if (offset == IDC_CH_ON_OFFSET && code == BN_CLICKED) {
                         if (!g_kill_switch_tripped[idx]) {
                             channel_turn_output_on(idx);
+                            play_sound(SOUND_NORMAL);
+                        } else {
+                            play_sound(SOUND_ERROR);
                         }
                     } else if (offset == IDC_CH_OFF_OFFSET && code == BN_CLICKED) {
                         channel_turn_output_off(idx);
+                        play_sound(SOUND_NORMAL);
                     } else if (offset == IDC_CH_STATUS_OFFSET && code == STN_CLICKED) {
                         on_unit_kill_reset(idx);
                     } else if (offset == IDC_CH_SELECT_OFFSET && code == BN_CLICKED) {
@@ -7764,6 +7921,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         fill = g_brush_accent;
                     } else if (dis->CtlID == IDC_CMD_CHANGE_ICON_BTN) {
                         fill = g_brush_level_medium; /* orange - distinct from the other 3 */
+                    } else if (dis->CtlID == IDC_SOUND_TOGGLE_BTN) {
+                        fill = g_sound_enabled ? g_brush_accent : g_brush_level_off; /* muted = gray */
                     } else if (dis->CtlID == IDC_RESET_TO_DEFAULT_BTN) {
                         /* Light gray + black text (below) instead of the
                          * dark COLOR_APP_MUTED every other "off/neutral"

@@ -3,6 +3,12 @@
 
 IDI_APP_ICON ICON "app.ico"
 
+/* ECM Management System's three alert sounds, copied as-is from its
+ * alarm/ folder (mono 16-bit 44.1kHz, under half a second each). */
+IDW_SOUND_NORMAL WAVE "sounds/normal.wav"
+IDW_SOUND_HIGH   WAVE "sounds/high.wav"
+IDW_SOUND_ERROR  WAVE "sounds/error.wav"
+
 /* An application manifest, not just an icon, and a full VERSIONINFO
  * block below (Company/Product/Description/Version) - a completely
  * bare, stripped, unsigned exe with zero of this metadata is exactly

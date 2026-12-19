@@ -27,7 +27,7 @@ x86_64-w64-mingw32-gcc -std=c99 -Wall -Wextra -Wpedantic -Werror -Wno-cast-funct
   -o "$OUT/app.exe" "$ROOT"/src/main.c "$ROOT"/src/connection.c "$ROOT"/src/channels.c "$ROOT"/src/protocol.c \
   "$ROOT"/src/serial_port.c "$ROOT"/src/modbus.c "$ROOT"/src/sensor.c "$ROOT"/src/sensor_log.c \
   "$ROOT"/src/sensor_shared.c "$ROOT"/src/transit_dll.c "$OUT/app_res.o" \
-  -ladvapi32 -lgdi32 -luser32 -lmsimg32 -lgdiplus -lsetupapi
+  -ladvapi32 -lgdi32 -luser32 -lmsimg32 -lgdiplus -lsetupapi -lwinmm
 
 FAKE_FLAGS=""
 [ "$NOPW" = "nopw" ] && FAKE_FLAGS="-DFAKE_NO_PASSWORD_EXPORT"

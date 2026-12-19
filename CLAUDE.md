@@ -30,7 +30,7 @@ x86_64-w64-mingw32-gcc -std=c99 -Wall -Wextra -Wpedantic -Werror -Wno-cast-funct
   -fno-ident -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -Wl,--gc-sections \
   -o digital_noise_config_multi.exe src/main.c src/connection.c src/channels.c src/protocol.c \
   src/serial_port.c src/modbus.c src/sensor.c src/sensor_log.c src/sensor_shared.c src/transit_dll.c src/app_res.o \
-  -ladvapi32 -lgdi32 -luser32 -lmsimg32 -lgdiplus -lsetupapi
+  -ladvapi32 -lgdi32 -luser32 -lmsimg32 -lgdiplus -lsetupapi -lwinmm
 ```
 
 `build.bat` in the repo root is stale (missing `-lgdiplus -lsetupapi`, and the
