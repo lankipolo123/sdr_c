@@ -3063,9 +3063,76 @@ static bool g_launch_power_on_done; /* one-shot - only the FIRST RS422
                                       * which shouldn't silently power
                                       * everything back on unasked). */
 
+/* ---- ECM's hardware-drop alarm ----
+ * conn_poll() already re-checks the link (CheckConnection) every tick and
+ * disconnects when the rack stops answering, and the poll timer already
+ * retries the connection every 5s while it's down. What ECM adds is the
+ * alarm: a working link lost WITHOUT anyone asking (not the Disconnect
+ * button, not closing the app - those set g_expected_disconnect first)
+ * logs ECM's CRITICAL ALARM line, plays the error tone, shows "Link
+ * Dropped" and ECM's warning box; when the retry gets it back, "RECONNECT
+ * SUCCESS" is logged and the box closes. Status only - nothing is turned
+ * back on by a reconnect (the launch power-on is first-connect-only). */
+static bool g_was_connected;
+static bool g_expected_disconnect;
+static bool g_link_dropped;
+static HWND g_drop_alarm;
+
+static INT_PTR CALLBACK drop_alarm_dlg_proc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    (void)lParam;
+    switch (msg) {
+        case WM_INITDIALOG:
+            SendDlgItemMessageA(dlg, IDC_DROP_ALARM_ICON, STM_SETICON,
+                                (WPARAM)LoadIconA(NULL, MAKEINTRESOURCEA(32515)) /* IDI_WARNING */, 0);
+            return TRUE;
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) {
+                DestroyWindow(dlg);
+                return TRUE;
+            }
+            break;
+        case WM_DESTROY:
+            g_drop_alarm = NULL;
+            return TRUE;
+        default:
+            break;
+    }
+    return FALSE;
+}
+
+static void on_hardware_dropped(void) {
+    g_link_dropped = true;
+    log_add_status_change("CRITICAL ALARM: Device dropped unexpectedly!");
+    play_sound(SOUND_ERROR);
+    if (g_drop_alarm == NULL) {
+        g_drop_alarm = CreateDialogParamA(g_hinst, MAKEINTRESOURCEA(IDD_DROP_ALARM), g_hwnd, drop_alarm_dlg_proc, 0);
+    }
+    if (g_drop_alarm != NULL) {
+        ShowWindow(g_drop_alarm, SW_SHOW);
+        SetForegroundWindow(g_drop_alarm);
+    }
+}
+
+static void on_hardware_recovered(void) {
+    g_link_dropped = false;
+    log_add_status_change("RECONNECT SUCCESS: Hardware re-established");
+    if (g_drop_alarm != NULL) {
+        DestroyWindow(g_drop_alarm);
+    }
+}
+
 static void conn_on_connected_changed(bool connected, void *ctx) {
     (void)ctx;
-    SetDlgItemTextA(g_hwnd, IDC_CONN_STATUS_LBL, connected ? "Connected" : "Disconnected");
+    if (!connected && g_was_connected && !g_expected_disconnect) {
+        on_hardware_dropped();
+    } else if (connected && g_link_dropped) {
+        on_hardware_recovered();
+    } else if (!connected && g_expected_disconnect) {
+        g_link_dropped = false; /* a deliberate disconnect ends any pending alarm */
+    }
+    g_expected_disconnect = false;
+    g_was_connected = connected;
+    SetDlgItemTextA(g_hwnd, IDC_CONN_STATUS_LBL, connected ? "Connected" : g_link_dropped ? "Link Dropped" : "Disconnected");
     EnableWindow(GetDlgItem(g_hwnd, IDC_CONNECT_BTN), TRUE);
     SetWindowTextA(GetDlgItem(g_hwnd, IDC_CONNECT_BTN), connected ? "Disconnect" : "Connect");
     InvalidateRect(GetDlgItem(g_hwnd, IDC_CONN_STATUS_LBL), NULL, TRUE);
@@ -3152,6 +3219,7 @@ static void on_connect_clicked(void) {
     char parity;
 
     if (conn_is_connected(&g_conn)) {
+        g_expected_disconnect = true; /* the user's own Disconnect - not a drop */
         conn_disconnect(&g_conn);
         return;
     }
@@ -8153,6 +8221,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
              * own comment. This is just the generic teardown. */
             KillTimer(hwnd, ID_POLL_TIMER);
             if (conn_is_connected(&g_conn)) {
+                g_expected_disconnect = true; /* closing the app - not a drop */
                 conn_disconnect(&g_conn);
             }
             if (sensor_is_connected(&g_sensor)) {

@@ -141,6 +141,12 @@
 #define IDW_SOUND_HIGH              3002
 #define IDW_SOUND_ERROR             3003
 
+/* ECM's hardware-drop alarm box (modeless - the 5s reconnect keeps
+ * running while it's up, and it closes itself when the rack is back).
+ * See on_hardware_dropped() in main.c. */
+#define IDD_DROP_ALARM              1093
+#define IDC_DROP_ALARM_ICON         1094
+
 #define IDC_LOG_LISTBOX      1020
 #define IDC_LOG_CLEAR_BTN    1021
 /* Opens a bigger, dedicated popup window showing the whole log as one
