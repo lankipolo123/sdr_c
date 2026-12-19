@@ -147,6 +147,11 @@
 #define IDD_DROP_ALARM              1093
 #define IDC_DROP_ALARM_ICON         1094
 
+/* ECM's editable company name - click the wordmark under the logo for
+ * this "Update Name" prompt. See on_company_name_clicked() in main.c. */
+#define IDD_COMPANY_NAME            1095
+#define IDC_COMPANY_NAME_EDIT       1096
+
 #define IDC_LOG_LISTBOX      1020
 #define IDC_LOG_CLEAR_BTN    1021
 /* Opens a bigger, dedicated popup window showing the whole log as one

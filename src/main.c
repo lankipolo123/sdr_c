@@ -573,6 +573,17 @@ static int g_spectrum_unit;
  * have a retrievable control ID (channel_*_id() covers everything else
  * per-card - GetDlgItem() finds those directly). */
 static HWND g_header_panel;
+
+/* ECM's editable company name - the wordmark under the logo (and the
+ * system report's heading). [Branding] CompanyName in the .ini, HELIX
+ * DEFENSE by default. Click the wordmark to change it. */
+static char g_company_name[48] = "HELIX DEFENSE";
+/* The wordmark's rect in main-window client coordinates (the header
+ * panel sits at SIDEBAR_X,6 and draws it at 20,118-250,142). */
+#define WORDMARK_LEFT   (SIDEBAR_X + 20)
+#define WORDMARK_TOP    (6 + 118)
+#define WORDMARK_RIGHT  (SIDEBAR_X + 250)
+#define WORDMARK_BOTTOM (6 + 142)
 static HWND g_quick_panel_label; /* "Commands" - leftmost column of the same
                                    * content row as AVG TEMP/Highest Temp Today/
                                    * Mode, same Y as their captions, centered over
@@ -1080,7 +1091,38 @@ static LRESULT CALLBACK panel_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, 
             old_extra = SetTextCharacterExtra(hdc, 3);
             SetTextColor(hdc, COLOR_APP_TEXT);
             SetBkMode(hdc, TRANSPARENT);
-            DrawTextA(hdc, "HELIX DEFENSE", -1, &wm_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            /* The editable company name (ECM's EditableCompanyLabel) -
+             * the default HELIX DEFENSE draws exactly as before; a
+             * longer name loses the letter-spacing first, then shrinks
+             * the font until it fits the same rect (ECM's paintEvent
+             * does the same), so the header never shifts. */
+            {
+                SIZE sz;
+                HFONT fitted = NULL;
+                int len = lstrlenA(g_company_name);
+                int width = wm_rc.right - wm_rc.left - 4;
+                GetTextExtentPoint32A(hdc, g_company_name, len, &sz);
+                if (sz.cx > width) {
+                    SetTextCharacterExtra(hdc, 0);
+                    GetTextExtentPoint32A(hdc, g_company_name, len, &sz);
+                }
+                if (sz.cx > width) {
+                    int px;
+                    for (px = 15; px >= 8; px--) {
+                        HFONT f = CreateFontA(-px, 0, 0, 0, FW_BLACK, FALSE, FALSE, FALSE,
+                                              ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                              DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+                        SelectObject(hdc, f);
+                        if (fitted) DeleteObject(fitted);
+                        fitted = f;
+                        GetTextExtentPoint32A(hdc, g_company_name, len, &sz);
+                        if (sz.cx <= width) break;
+                    }
+                }
+                DrawTextA(hdc, g_company_name, -1, &wm_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                SelectObject(hdc, old_font);
+                if (fitted) DeleteObject(fitted);
+            }
             SetTextCharacterExtra(hdc, old_extra);
             SelectObject(hdc, old_font);
         }
@@ -5707,6 +5749,61 @@ static void set_sound_enabled(bool enabled) {
     play_sound(SOUND_NORMAL); /* no-op when muted */
 }
 
+/* ECM's "Update Name" prompt for the company name under the logo. */
+static INT_PTR CALLBACK company_name_dlg_proc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    (void)lParam;
+    switch (msg) {
+        case WM_INITDIALOG:
+            SendDlgItemMessageA(dlg, IDC_COMPANY_NAME_EDIT, EM_LIMITTEXT, sizeof(g_company_name) - 1, 0);
+            SetDlgItemTextA(dlg, IDC_COMPANY_NAME_EDIT, g_company_name);
+            SendDlgItemMessageA(dlg, IDC_COMPANY_NAME_EDIT, EM_SETSEL, 0, -1);
+            SetFocus(GetDlgItem(dlg, IDC_COMPANY_NAME_EDIT));
+            return FALSE; /* focus set above */
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDOK) {
+                char name[sizeof(g_company_name)];
+                char *start = name;
+                int end;
+                GetDlgItemTextA(dlg, IDC_COMPANY_NAME_EDIT, name, sizeof(name));
+                while (*start == ' ') start++;
+                end = lstrlenA(start);
+                while (end > 0 && start[end - 1] == ' ') start[--end] = '\0';
+                {
+                    char path[MAX_PATH + 8];
+                    get_ini_path(path);
+                    /* Empty = back to the default (the key is removed). */
+                    WritePrivateProfileStringA("Branding", "CompanyName", start[0] ? start : NULL, path);
+                }
+                EndDialog(dlg, IDOK);
+                return TRUE;
+            }
+            if (LOWORD(wParam) == IDCANCEL) {
+                EndDialog(dlg, IDCANCEL);
+                return TRUE;
+            }
+            break;
+        default:
+            break;
+    }
+    return FALSE;
+}
+
+static void on_company_name_clicked(HWND hwnd) {
+    char line[96];
+    char before[sizeof(g_company_name)];
+    lstrcpynA(before, g_company_name, (int)sizeof(before));
+    if (DialogBoxParamA(g_hinst, MAKEINTRESOURCEA(IDD_COMPANY_NAME), hwnd, company_name_dlg_proc, 0) != IDOK) {
+        return;
+    }
+    get_company_name(g_company_name, sizeof(g_company_name));
+    if (lstrcmpA(before, g_company_name) == 0) {
+        return;
+    }
+    InvalidateRect(g_header_panel, NULL, FALSE);
+    wsprintfA(line, "Company name -> %s", g_company_name);
+    log_add_status_change(line);
+}
+
 /* ---- ECM's temperature status tiers (rack-wide average) ----
  * >= 40 CRITICAL, >= 35 WARNING, >= 32 LOW ALERT, >= 28 NORMAL, else
  * OPTIMAL - ECM's thresholds and colors (temp_tier_for()/
@@ -7063,6 +7160,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             load_sensor_port();
             load_session_history();
             load_sound_setting();
+            get_company_name(g_company_name, sizeof(g_company_name));
             load_custom_logo();
             apply_custom_app_icon(hwnd);
             load_branding_icon(hwnd);
@@ -7294,7 +7392,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
 
+        case WM_SETCURSOR:
+            /* Hand cursor over the wordmark - it's clickable now. The
+             * header panel has no SS_NOTIFY, so the mouse is ours there. */
+            if ((HWND)wParam == hwnd && LOWORD(lParam) == HTCLIENT) {
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                if (pt.x >= WORDMARK_LEFT && pt.x < WORDMARK_RIGHT && pt.y >= WORDMARK_TOP && pt.y < WORDMARK_BOTTOM) {
+                    SetCursor(LoadCursorA(NULL, MAKEINTRESOURCEA(32649))); /* IDC_HAND */
+                    return TRUE;
+                }
+            }
+            break;
+
         case WM_LBUTTONDOWN: {
+            {
+                int wx = (short)LOWORD(lParam);
+                int wy = (short)HIWORD(lParam);
+                if (wx >= WORDMARK_LEFT && wx < WORDMARK_RIGHT && wy >= WORDMARK_TOP && wy < WORDMARK_BOTTOM) {
+                    on_company_name_clicked(hwnd);
+                    return 0;
+                }
+            }
             /* Only ever reaches here for a click on truly empty client
              * area that no child control claims - every real button/
              * combo/gauge/label still gets its own click first and
@@ -8272,6 +8392,19 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     (void)nCmdShow; /* always starts maximized instead - see SW_SHOWMAXIMIZED below */
 
     g_hinst = hInstance;
+
+    /* Only one copy at a time (ECM's single-instance guard) - a second
+     * copy would fight the first over the RS422 dongle, the .ini and the
+     * sensor CSV. The mutex is never closed: holding it until this
+     * process exits is the lock. */
+    {
+        HANDLE instance_mutex = CreateMutexA(NULL, FALSE, "ECMController_SingleInstance");
+        if (instance_mutex != NULL && GetLastError() == ERROR_ALREADY_EXISTS) {
+            MessageBoxA(NULL, "ECM Controller is already running.", "Instance Running", MB_OK | MB_ICONWARNING);
+            CloseHandle(instance_mutex);
+            return 0;
+        }
+    }
 
     /* g_light_mode defaults false (dark) - the real "which theme did the
      * user last pick" answer isn't known until load_settings() reads
