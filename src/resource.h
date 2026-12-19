@@ -120,6 +120,14 @@
  * red = it returned an error. Owner-drawn STATIC, see draw_tx_link(). */
 #define IDC_TX_LINK_GRAPH           1087
 
+/* ECM's Channel Uptime History - each unit's last 5 ON sessions (length
+ * + date), kept in the app's .ini. Button in the Activity Log header;
+ * plain read-only text window like the Activity Log's full view. See
+ * on_uptime_history_clicked() in main.c. */
+#define IDC_UPTIME_HISTORY_BTN      1088
+#define IDC_UPTIME_VIEW_EDIT        1089
+#define IDC_UPTIME_VIEW_CLOSE_BTN   1090
+
 #define IDC_LOG_LISTBOX      1020
 #define IDC_LOG_CLEAR_BTN    1021
 /* Opens a bigger, dedicated popup window showing the whole log as one

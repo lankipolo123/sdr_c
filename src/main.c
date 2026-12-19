@@ -473,6 +473,23 @@ static HICON g_default_icon_small;
 static ULONGLONG g_channel_uptime_base_seconds[MAX_CHANNELS];
 static ULONGLONG g_channel_on_since_ms[MAX_CHANNELS];
 static bool g_channel_on_prev[MAX_CHANNELS];
+
+/* ECM's Channel Uptime History: each unit's last SESSION_HISTORY_LEN
+ * completed ON sessions, newest first - how long it ran and the date it
+ * ended. Unlike the running uptime above (in memory only, by design),
+ * this is a record: written to the app's .ini every time a session ends
+ * (History1..5 under [UnitN]) and read back at launch for the Uptime
+ * History window - it never changes what any unit does. */
+#define SESSION_HISTORY_LEN 5
+typedef struct {
+    ULONGLONG seconds;
+    char date[12]; /* MM/DD/YYYY */
+} UptimeSession;
+static UptimeSession g_session_history[MAX_CHANNELS][SESSION_HISTORY_LEN];
+static int g_session_count[MAX_CHANNELS];
+static HWND g_uptime_view_hwnd;
+static void record_session(int idx, ULONGLONG seconds); /* defined after get_ini_path() */
+static void format_uptime(char *out, ULONGLONG total_seconds);
 static int g_uptime_tick_counter;
 
 static WNDPROC g_panel_orig_proc;
@@ -4043,8 +4060,21 @@ static void on_reset_to_default_clicked(void) {
  * an ON action. Launch auto-connect and the Reset to Default button
  * still power everything on with Pseudo Random Noise, unchanged - only
  * app close's own behavior reversed. */
+/* Closing the app ends every session still running - recorded into the
+ * Uptime History like any other OFF, before the close turns anything off. */
+static void end_running_sessions(void) {
+    int ci;
+    for (ci = 0; ci < MAX_CHANNELS; ci++) {
+        if (g_channel_on_prev[ci]) {
+            record_session(ci, (GetTickCount64() - g_channel_on_since_ms[ci]) / 1000);
+            g_channel_on_prev[ci] = false;
+        }
+    }
+}
+
 static void on_app_close_shutdown(void) {
     int i;
+    end_running_sessions();
     save_last_state_to_ini();
     for (i = 0; i < MAX_CHANNELS; i++) {
         channel_turn_output_off(i);
@@ -4059,6 +4089,7 @@ static void on_app_close_shutdown(void) {
  * transmitting keeps transmitting after the app exits, same as this
  * app's original pre-revision close behavior. */
 static void on_close_keep_running(void) {
+    end_running_sessions();
     save_last_state_to_ini();
     log_add_status_change("App closing: last state saved, channels left running");
 }
@@ -5139,6 +5170,192 @@ static void save_last_state_to_ini(void) {
     }
 }
 
+static void save_session_history(int idx) {
+    char path[MAX_PATH + 8];
+    char section[16];
+    int r;
+    get_ini_path(path);
+    wsprintfA(section, "Unit%d", idx + 1);
+    for (r = 0; r < SESSION_HISTORY_LEN; r++) {
+        char key[12];
+        wsprintfA(key, "History%d", r + 1);
+        if (r < g_session_count[idx]) {
+            char value[40];
+            wsprintfA(value, "%lu %s", (unsigned long)g_session_history[idx][r].seconds, g_session_history[idx][r].date);
+            WritePrivateProfileStringA(section, key, value, path);
+        } else {
+            WritePrivateProfileStringA(section, key, NULL, path); /* removes the key */
+        }
+    }
+}
+
+static void record_session(int idx, ULONGLONG seconds) {
+    SYSTEMTIME st;
+    int r;
+    if (seconds < 1) {
+        return; /* a blip, not a session */
+    }
+    for (r = SESSION_HISTORY_LEN - 1; r > 0; r--) {
+        g_session_history[idx][r] = g_session_history[idx][r - 1];
+    }
+    GetLocalTime(&st);
+    g_session_history[idx][0].seconds = seconds;
+    wsprintfA(g_session_history[idx][0].date, "%02u/%02u/%04u", st.wMonth, st.wDay, st.wYear);
+    if (g_session_count[idx] < SESSION_HISTORY_LEN) {
+        g_session_count[idx]++;
+    }
+    save_session_history(idx);
+}
+
+static void load_session_history(void) {
+    char path[MAX_PATH + 8];
+    int idx;
+    get_ini_path(path);
+    for (idx = 0; idx < MAX_CHANNELS; idx++) {
+        char section[16];
+        int r;
+        wsprintfA(section, "Unit%d", idx + 1);
+        g_session_count[idx] = 0;
+        for (r = 0; r < SESSION_HISTORY_LEN; r++) {
+            char key[12];
+            char value[40];
+            char *space;
+            wsprintfA(key, "History%d", r + 1);
+            GetPrivateProfileStringA(section, key, "", value, sizeof(value), path);
+            space = strchr(value, ' ');
+            if (value[0] == '\0' || space == NULL) {
+                break;
+            }
+            *space = '\0';
+            g_session_history[idx][r].seconds = (ULONGLONG)strtoul(value, NULL, 10);
+            lstrcpynA(g_session_history[idx][r].date, space + 1, (int)sizeof(g_session_history[idx][r].date));
+            g_session_count[idx]++;
+        }
+    }
+}
+
+static LRESULT CALLBACK uptime_view_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND: {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            FillRect((HDC)wParam, &rc, g_brush_panel);
+            return 1;
+        }
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = (HDC)wParam;
+            SetTextColor(hdc, COLOR_APP_TEXT);
+            SetBkColor(hdc, COLOR_APP_FIELD_BG);
+            return (LRESULT)g_brush_field;
+        }
+        case WM_SIZE: {
+            int w = LOWORD(lParam);
+            int h = HIWORD(lParam);
+            MoveWindow(GetDlgItem(hwnd, IDC_UPTIME_VIEW_EDIT), 12, 12, w - 24, h - 52, TRUE);
+            MoveWindow(GetDlgItem(hwnd, IDC_UPTIME_VIEW_CLOSE_BTN), w - 12 - 80, h - 32, 80, 24, TRUE);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDC_UPTIME_VIEW_CLOSE_BTN && HIWORD(wParam) == BN_CLICKED) {
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_DESTROY:
+            g_uptime_view_hwnd = NULL;
+            return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wParam, lParam);
+}
+
+/* ECM's Channel Uptime History table as monospace text: one row per unit,
+ * Record 1 (Newest) .. Record 5 (Oldest), "--:--:--  --/--/----" for an
+ * empty slot. A snapshot - reopen it to see sessions that ended since. */
+static void on_uptime_history_clicked(void) {
+    static bool class_registered;
+    static char text[4096];
+    int idx, r, len = 0;
+    int win_w = 980, win_h = 440;
+    HWND edit_ctrl;
+
+    if (g_uptime_view_hwnd) {
+        DestroyWindow(g_uptime_view_hwnd); /* reopen fresh with the latest sessions */
+    }
+    if (!class_registered) {
+        WNDCLASSEXA wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = uptime_view_wnd_proc;
+        wc.hInstance = g_hinst;
+        wc.hCursor = LoadCursorA(NULL, MAKEINTRESOURCEA(32512)); /* IDC_ARROW */
+        wc.lpszClassName = "ECMUptimeViewWnd";
+        RegisterClassExA(&wc);
+        class_registered = true;
+    }
+
+    len += wsprintfA(text + len, "%-7s", "Unit");
+    for (r = 0; r < SESSION_HISTORY_LEN; r++) {
+        char head[24];
+        if (r == 0) lstrcpyA(head, "Record 1 (Newest)");
+        else if (r == SESSION_HISTORY_LEN - 1) wsprintfA(head, "Record %d (Oldest)", r + 1);
+        else wsprintfA(head, "Record %d", r + 1);
+        len += wsprintfA(text + len, "%-24s", head);
+    }
+    len += wsprintfA(text + len, "\r\n");
+    for (idx = 0; idx < MAX_CHANNELS; idx++) {
+        len += wsprintfA(text + len, "CH %02d  ", idx + 1);
+        for (r = 0; r < SESSION_HISTORY_LEN; r++) {
+            char cell[40];
+            if (r < g_session_count[idx]) {
+                char dur[24];
+                format_uptime(dur, g_session_history[idx][r].seconds);
+                wsprintfA(cell, "%s  %s", dur, g_session_history[idx][r].date);
+            } else {
+                lstrcpyA(cell, "--:--:--  --/--/----");
+            }
+            len += wsprintfA(text + len, "%-24s", cell);
+        }
+        len += wsprintfA(text + len, "\r\n");
+    }
+
+    {
+        RECT win_rc = { 0, 0, 0, 0 };
+        RECT screen_rc;
+        int x, y;
+        win_rc.right = win_w;
+        win_rc.bottom = win_h;
+        AdjustWindowRectEx(&win_rc, WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME, FALSE, 0);
+        SystemParametersInfoA(SPI_GETWORKAREA, 0, &screen_rc, 0);
+        x = screen_rc.left + ((screen_rc.right - screen_rc.left) - (win_rc.right - win_rc.left)) / 2;
+        y = screen_rc.top + ((screen_rc.bottom - screen_rc.top) - (win_rc.bottom - win_rc.top)) / 2;
+        g_uptime_view_hwnd = CreateWindowExA(0, "ECMUptimeViewWnd", "Channel Uptime History",
+                                              WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+                                              x, y, win_rc.right - win_rc.left, win_rc.bottom - win_rc.top,
+                                              g_hwnd, NULL, g_hinst, NULL);
+    }
+    if (!g_uptime_view_hwnd) {
+        return;
+    }
+    edit_ctrl = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", text,
+                                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL |
+                                 ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
+                                 12, 12, win_w - 24, win_h - 52, g_uptime_view_hwnd,
+                                 (HMENU)(INT_PTR)IDC_UPTIME_VIEW_EDIT, g_hinst, NULL);
+    if (edit_ctrl) {
+        SendMessageA(edit_ctrl, WM_SETFONT, (WPARAM)g_mono_font, TRUE);
+    }
+    {
+        HWND close_btn = CreateWindowExA(0, "BUTTON", "Close",
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                          win_w - 12 - 80, win_h - 32, 80, 24, g_uptime_view_hwnd,
+                                          (HMENU)(INT_PTR)IDC_UPTIME_VIEW_CLOSE_BTN, g_hinst, NULL);
+        if (close_btn) {
+            SendMessageA(close_btn, WM_SETFONT, (WPARAM)g_font, TRUE);
+        }
+    }
+    ShowWindow(g_uptime_view_hwnd, SW_SHOW);
+}
+
 /* Writes whatever's currently in the Sensor Port combo - called right
  * after a successful sensor_connect() (manual click or startup auto-
  * connect), not on close, so it's remembered even if the app never
@@ -5940,7 +6157,7 @@ static void build_controls(HWND hwnd) {
     }
 
     g_log_header_icon = add_header_icon(hwnd, 22, LOG_PANEL_Y + 10, ICON_LIST);
-    g_log_header_lbl = add_header(hwnd, "Activity Log", 40, LOG_PANEL_Y + 10, 200, 18);
+    g_log_header_lbl = add_header(hwnd, "Activity Log", 40, LOG_PANEL_Y + 10, 110, 18); /* 110, not 200: room for Uptime History */
     /* Right edge of both the Clear button and the listbox is pinned to
      * the same margin (12px in from the panel's own right edge,
      * matching the 12px left margin: content starts at x=22, panel at
@@ -5953,6 +6170,9 @@ static void build_controls(HWND hwnd) {
      * everywhere else two buttons sit side by side on this panel. */
     add_ctrl(hwnd, "BUTTON", "View Full", BS_OWNERDRAW | WS_TABSTOP,
              SIDEBAR_X + SIDEBAR_W - 12 - 60 - 8 - 76, LOG_PANEL_Y + 8, 76, 20, IDC_LOG_VIEW_BTN);
+    /* ECM's Channel Uptime History - left of View Full, same 8px gap. */
+    add_ctrl(hwnd, "BUTTON", "Uptime History", BS_OWNERDRAW | WS_TABSTOP,
+             SIDEBAR_X + SIDEBAR_W - 12 - 60 - 8 - 76 - 8 - 110, LOG_PANEL_Y + 8, 110, 20, IDC_UPTIME_HISTORY_BTN);
     /* ECM's TX LINK strip, between the header and the log lines it
      * summarizes - see draw_tx_link(). The listbox gives up 50px for it. */
     add_ctrl(hwnd, "STATIC", NULL, SS_OWNERDRAW,
@@ -6317,11 +6537,12 @@ static void relayout_for_size(HWND hwnd, int client_w, int client_h) {
     }
 
     MoveWindow(g_log_header_icon, 22, log_y + 10, 14, 14, FALSE);
-    MoveWindow(g_log_header_lbl, 40, log_y + 10, 200, 18, FALSE);
+    MoveWindow(g_log_header_lbl, 40, log_y + 10, 110, 18, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_TX_LINK_GRAPH), 22, log_y + 34, sidebar_w + SIDEBAR_X - 34, 44, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_LOG_LISTBOX), 22, log_y + 84, sidebar_w + SIDEBAR_X - 34, LOG_PANEL_H - 96, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_LOG_CLEAR_BTN), SIDEBAR_X + sidebar_w - 12 - 60, log_y + 8, 60, 20, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_LOG_VIEW_BTN), SIDEBAR_X + sidebar_w - 12 - 60 - 8 - 76, log_y + 8, 76, 20, FALSE);
+    MoveWindow(GetDlgItem(hwnd, IDC_UPTIME_HISTORY_BTN), SIDEBAR_X + sidebar_w - 12 - 60 - 8 - 76 - 8 - 110, log_y + 8, 110, 20, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_SPECTRUM_UNIT_COMBO), 236, SIDEBAR_CONTENT_TOP + 8, 56, 140, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_SPECTRUM_ALL_BTN), SIDEBAR_X + sidebar_w - 12 - 60, SIDEBAR_CONTENT_TOP + 8, 60, 20, FALSE);
     MoveWindow(GetDlgItem(hwnd, IDC_SPECTRUM_PLOT), 22, SIDEBAR_CONTENT_TOP + 34,
@@ -6447,6 +6668,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             refresh_port_list();
             refresh_sensor_port_list();
             load_sensor_port();
+            load_session_history();
             load_custom_logo();
             apply_custom_app_icon(hwnd);
             load_branding_icon(hwnd);
@@ -6647,7 +6869,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         if (on && !g_channel_on_prev[ci]) {
                             g_channel_on_since_ms[ci] = GetTickCount64();
                         } else if (!on && g_channel_on_prev[ci]) {
-                            g_channel_uptime_base_seconds[ci] += (GetTickCount64() - g_channel_on_since_ms[ci]) / 1000;
+                            ULONGLONG session = (GetTickCount64() - g_channel_on_since_ms[ci]) / 1000;
+                            g_channel_uptime_base_seconds[ci] += session;
+                            record_session(ci, session);
                         }
                         g_channel_on_prev[ci] = on;
                     }
@@ -6766,6 +6990,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             if (id == IDC_LOG_CLEAR_BTN && code == BN_CLICKED) {
                 SendDlgItemMessageA(hwnd, IDC_LOG_LISTBOX, LB_RESETCONTENT, 0, 0);
+                return 0;
+            }
+            if (id == IDC_UPTIME_HISTORY_BTN && code == BN_CLICKED) {
+                on_uptime_history_clicked();
                 return 0;
             }
             if (id == IDC_LOG_VIEW_BTN && code == BN_CLICKED) {
