@@ -8,8 +8,8 @@ printf "Also delete settings and sensor logs in %s? [y/N] " "$DEST"
 read -r answer
 case "$answer" in
     y|Y) rm -rf "$DEST" ;;
-    *) rm -rf "$DEST/ECMController" "$DEST/ecm-sensor-service" "$DEST/lib" "$DEST/sounds" "$DEST/icon.png" \
-              "$DEST/README.txt" "$DEST/uninstall.sh"
+    *) rm -rf "$DEST/ECMController" "$DEST/ecm-sensor-service" "$DEST/ecm-probe" "$DEST/ecm-check.sh" "$DEST/lib" \
+              "$DEST/sounds" "$DEST/icon.png" "$DEST/README.txt" "$DEST/TESTING.txt" "$DEST/uninstall.sh"
        echo "Settings and logs kept in $DEST" ;;
 esac
 echo "ECM Controller removed."

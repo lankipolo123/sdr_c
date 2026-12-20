@@ -38,7 +38,19 @@ three pieces have their own Linux file: the serial port
 (`core/sensor_service_posix.c`). The Windows build is unchanged
 (byte-identical exe).
 
+Field test: the package has TESTING.txt (step-by-step checklist) and
+ecm-check.sh (+ ecm-probe) which writes ~/ecm-check-report.txt with OS,
+permissions, USB adapter, brltty/ModemManager, which port the rack
+answers on and the sensor readings - ask the user for that file when a
+real-hardware test fails. ecm-probe never sends channel commands.
+
 Linux specifics:
+- Transit finds the rack on ttyUSB*, ttyACM*, then real ttyS* ports.
+- On first start the sensors only auto-connect to a port saved earlier
+  (Windows tries the first port in the list - on Linux that may be the
+  rack's adapter).
+- install.sh offers to remove brltty: on Ubuntu it grabs CH340 adapters
+  (the rack's kind) and /dev/ttyUSB* disappears.
 - Serial ports are `/dev/ttyUSB0`-style names (odd devices can be added
   to the lists with `ECM_EXTRA_PORTS=/dev/ttyAMA0:...`). The user must be in the
   `dialout` group.

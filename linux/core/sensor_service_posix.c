@@ -159,6 +159,13 @@ static int do_install(void) {
         return 1;
     }
     printf("Installed and started (%s).\n", UNIT_NAME);
+    /* user services stop at logout unless "lingering" is on - the Windows
+     * service keeps running with nobody logged in, so ask for the same */
+    if (system("loginctl enable-linger \"$(id -un)\" 2>/dev/null") == 0) {
+        printf("It keeps running after you log out too.\n");
+    } else {
+        printf("Note: it stops when you log out. To keep it running: sudo loginctl enable-linger $USER\n");
+    }
     return 0;
 }
 

@@ -23,8 +23,9 @@
  * Not included: DevTemp / GetCachedDevTemp / Start-/StopBackgroundTempPolling.
  * The app doesn't call them (it reads temperatures itself).
  *
- * Serial ports: tries /dev/ttyUSB* then /dev/ttyACM* (USB adapters), or
- * exactly the ports listed in TRANSIT_PORTS (separated by ':' or ','),
+ * Serial ports: tries /dev/ttyUSB*, /dev/ttyACM* (USB adapters), then the
+ * built-in /dev/ttyS* ports that really exist (like the DLL trying every
+ * COM port), or exactly the ports listed in TRANSIT_PORTS (':' or ','),
  * e.g. TRANSIT_PORTS=/dev/ttyS0. The user needs to be in the "dialout"
  * group to open them.
  *
@@ -48,6 +49,9 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/serial.h>
+#endif
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -241,6 +245,24 @@ static int try_port(const char *path) {
     return 0;
 }
 
+/* ttyS0..ttyS31 exist even with no hardware behind them - skip those
+ * (otherwise each would cost a hello timeout). */
+static int real_serial_port(const char *path) {
+#ifdef TIOCGSERIAL
+    struct serial_struct ss;
+    int fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC), real;
+    if (fd < 0) {
+        return 0;
+    }
+    real = ioctl(fd, TIOCGSERIAL, &ss) == 0 && ss.type != PORT_UNKNOWN;
+    close(fd);
+    return real;
+#else
+    (void)path;
+    return 0;
+#endif
+}
+
 static int try_glob(const char *pattern) {
     glob_t g;
     size_t i;
@@ -263,6 +285,9 @@ static int try_glob(const char *pattern) {
         }
     }
     for (i = 0; i < g.gl_pathc && !found; i++) {
+        if (strncmp(g.gl_pathv[i], "/dev/ttyS", 9) == 0 && !real_serial_port(g.gl_pathv[i])) {
+            continue;
+        }
         found = try_port(g.gl_pathv[i]);
     }
     globfree(&g);
@@ -281,8 +306,8 @@ EXPORT long AutoConnectSDR(char *buf, long len) {
                  path = strtok_r(NULL, ":,", &save)) {
                 try_port(path);
             }
-        } else if (!try_glob("/dev/ttyUSB*")) {
-            try_glob("/dev/ttyACM*");
+        } else if (!try_glob("/dev/ttyUSB*") && !try_glob("/dev/ttyACM*")) {
+            try_glob("/dev/ttyS*");
         }
     }
     ok = g_fd >= 0;

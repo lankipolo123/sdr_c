@@ -197,6 +197,7 @@ static void play_sound(int which) {
     if (!g_sound_enabled) return;
     if (!looked) {
         player = g_find_program_in_path("paplay");
+        if (!player) player = g_find_program_in_path("pw-play");
         if (!player) player = g_find_program_in_path("aplay");
         looked = true;
     }
@@ -215,7 +216,9 @@ static ULONGLONG g_loading_t0;
 
 static void loading_show(const char *message) {
     GtkWidget *label;
-    g_loading = gtk_window_new(GTK_WINDOW_POPUP);
+    g_loading = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_decorated(GTK_WINDOW(g_loading), FALSE);
+    gtk_window_set_type_hint(GTK_WINDOW(g_loading), GDK_WINDOW_TYPE_HINT_SPLASHSCREEN);
     gtk_window_set_default_size(GTK_WINDOW(g_loading), 240, 80);
     gtk_window_set_position(GTK_WINDOW(g_loading), GTK_WIN_POS_CENTER);
     gtk_window_set_transient_for(GTK_WINDOW(g_loading), GTK_WINDOW(g_window));
@@ -393,8 +396,15 @@ static void on_sensor_connect_clicked(void) {
 }
 
 static void auto_connect_sensor_on_startup(void) {
-    char port[32];
+    char port[32], saved[32], path[MAX_PATH + 32];
     if (sensor_is_connected(&g_sensor) || combo_text(g_sensor_port_combo, port, sizeof(port))[0] == '\0') return;
+    /* Linux: only a port the user picked before (Windows also tries the
+     * first port in the list - here that may be the rack's own adapter,
+     * and holding it would keep Transit from finding the rack). */
+    get_ini_path(path);
+    if (GetPrivateProfileStringA("Sensor", "Port", "", saved, sizeof(saved), path) == 0 || strcmp(saved, port) != 0) {
+        return;
+    }
     if (!sensor_connect(&g_sensor, port, SENSOR_BAUD, SENSOR_PARITY, SENSOR_DATABITS)) {
         char msg[128];
         g_snprintf(msg, sizeof(msg), "Failed to open %s", port);

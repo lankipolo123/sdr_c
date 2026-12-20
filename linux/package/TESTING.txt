@@ -1,0 +1,37 @@
+ECM Controller for Linux - test checklist
+=========================================
+
+Before you start
+- Run ./install.sh. If it adds you to the dialout group, log out and in.
+- Plug in the rack's USB adapter and the sensors' USB adapter.
+- If anything below fails: close the app, run
+      ~/.local/share/ECMController/ecm-check.sh
+  and send the file it writes (~/ecm-check-report.txt) with a note of
+  which step failed.
+
+1. Start "ECM Controller" from the app menu.
+   - "Connecting..." shows briefly, then Connection & Settings says
+     "Connected" and all 16 units turn ON (green), PRN Mode 1, Full band.
+2. Temperature sensors: in Ambient Temperature pick the sensors' port,
+   press Connect. Status becomes "Online", BAY1-4 readings show on the
+   heat map, AVG TEMP and Highest Temp Today fill in.
+   (Next start it reconnects to that port by itself.)
+3. One unit: OFF, then ON. Move its level slider High/Mid/Low/Off.
+   On a unit with FL/UL/DL: press UL, then DL, then FL.
+   Check the rack really follows each step.
+4. Mode: pick PRN Mode 2 on a unit and press Set. A password box appears.
+   (Until a password is built in, every password is refused and the unit
+   stays on its mode - expected for now.)
+5. Bulk Actions: press "Card Click: Off" so it says On, click 2-3 cards,
+   press OFF, then ON, then Mid.
+6. Emergency Shutdown (all off), Global Activate (all on).
+7. Pull the rack's USB cable: a red "CRITICAL ALARM" window appears and
+   the status says "Link Dropped". Plug it back: within ~5 s it says
+   Connected again.
+8. Save Config, change something, Load Config - it comes back.
+   Save Report - open the CSV.
+9. Close the window, choose "Turn Off and Close": every unit must turn
+   OFF on the rack before the app disappears.
+
+Also worth a look: Light Mode (the moon), Sound On/Off, Uptime History,
+View Full, Highest Temps, clicking the company name to rename it.
