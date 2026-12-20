@@ -42,8 +42,9 @@ $(B)/ECMController: $(APP_SRC) app/app.h $(B)/libecmcore.a
 $(B)/sounds: ../src/sounds/normal.wav ../src/sounds/high.wav ../src/sounds/error.wav
 	mkdir -p $@ && cp $^ $@/ && touch $@
 
+# Always rebuilt (FORCE), so the library never keeps an older password.
 PASSWORD_SHA256 ?=
-$(B)/lib/libtransit.so: libtransit/transit.c | $(B)
+$(B)/lib/libtransit.so: libtransit/transit.c FORCE | $(B)
 	$(MAKE) -C libtransit -B libtransit.so PASSWORD_SHA256=$(PASSWORD_SHA256)
 	mkdir -p $(B)/lib && cp libtransit/libtransit.so $@
 
@@ -75,4 +76,5 @@ clean:
 	rm -rf $(B)
 	$(MAKE) -C libtransit clean
 
-.PHONY: all check gui-check package clean
+.PHONY: all check gui-check package clean FORCE
+FORCE:
