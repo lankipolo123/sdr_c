@@ -281,6 +281,33 @@ Exact SendCommandToSDR rules (all checked against the real DLL):
 - Linux port writes `tcdrain` and purge clears input only, because the app
   sends one byte per call and a TX flush could drop queued bytes.
 
+### Linux port of the non-screen code: `linux/` (added 2026-12-20)
+
+`linux/Makefile` builds libtransit.so, `build/libecmcore.a` (the shared
+src/*.c core) and `build/ecm-sensor-service`; `make check` runs all Linux
+tests. Shared src files include `platform.h` (Windows: just
+`<windows.h>`; Linux: `linux/core/win32_shim.h`). Rules:
+- **The Windows exes must stay byte-identical** when touching shared code
+  for Linux: build both with `-Wl,--no-insert-timestamp` before/after and
+  compare sha256 (builds are reproducible). Only `#ifdef _WIN32`/macro-only
+  changes keep that true.
+- Linux-only files: `linux/core/serial_port_posix.c` (termios, exclusive
+  flock, ERROR_ACCESS_DENIED when busy), `sensor_shared_posix.c`
+  (shm `/ECMControllerSensorShared`, never unlinked - like Windows a
+  restarted service reuses it), `sensor_service_posix.c` (systemd user
+  service; no port saved -> waits, never guesses).
+- Shim facts: DWORD = unsigned long (64-bit, `%lu` stays right);
+  GetTickCount never wraps; HANDLE = fd + 1; wsprintfA caps at 1024 like
+  Windows (not format-checked, same as MinGW); LoadLibraryA resolves
+  relative paths from the exe folder (`lib/libtransit.so`);
+  GetModuleFileNameA honours `$ECM_DATA_DIR`; INI rewrite is tidied
+  (`key=value`, no blank lines) exactly like Wine does.
+- Linux build uses `-Os` like Windows: GCC 13 at `-O2` reports a false
+  array-bounds error in channels.c.
+- `linux/core/tests/expected/core_check_windows.txt` is the Windows exe's
+  output (run under Wine) for `core_check.c`; the Linux build must print
+  the same (lines starting `platform:` excluded).
+
 ### Known, not fixed (needs the user's call)
 
 - At ~1920px wide the Summary's Highest Temp Today block (560px, clamped

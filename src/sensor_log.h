@@ -15,7 +15,7 @@
  * that file's format, and a shared file two different-purposed writers
  * touch is asking for a merge conflict neither would ever see coming. */
 #pragma once
-#include <windows.h>
+#include "platform.h"
 #include <stdbool.h>
 #include "sensor.h"
 

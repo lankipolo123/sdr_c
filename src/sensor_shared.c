@@ -1,4 +1,8 @@
 #include "sensor_shared.h"
+
+/* Opening/closing the named mapping is Windows-only; Linux has its own
+ * (linux/core/sensor_shared_posix.c). Publish/read below are shared. */
+#ifdef _WIN32
 #include <sddl.h>
 
 /* "Allow Generic Read to Authenticated Users, full control to the
@@ -81,6 +85,8 @@ void sensor_shared_close(SensorShared *sh) {
         sh->mapping = NULL;
     }
 }
+
+#endif /* _WIN32 */
 
 void sensor_shared_publish(SensorShared *sh, const Sensor *s) {
     int i;

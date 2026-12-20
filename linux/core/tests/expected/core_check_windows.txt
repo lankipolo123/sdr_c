@@ -1,0 +1,120 @@
+== ini
+get Main/Name -> 11 [Hello World]
+get main/NAME -> 11 [Hello World]
+get Main/Quoted -> 10 [  spaced  ]
+get Main/Missing -> 4 [dflt]
+get Nope/Name -> 1 [x]
+get Other/name -> 6 [second]
+get Main/Name -> 4 [Hell]
+int Num 42
+int Neg -7
+int Bad 0
+int Big 3000000000
+int Missing -1
+get Main/Num -> 2 [43]
+get Other/Added -> 3 [yes]
+get Other/name -> 4 [gone]
+get Third/k -> 1 [v]
+get Fourth/a -> 4 [gone]
+--- ini file now
+; a comment
+[Main]
+Name=Hello World
+Quoted="  spaced  "
+Num=43
+Neg=-7
+Bad=abc
+Big=3000000000
+[Other]
+Added=yes
+[Third]
+k=v
+get S/k2 -> 2 [v2]
+--- new ini file
+[S]
+k=v
+k2=v2
+== strings
+lstrcpynA 4 [abc]
+lstrcpynA 10 [ab]
+wsprintfA [7E|4000000000|21.5|x|Q] len 22
+lstrcmpiA 1 1
+== modbus
+request 01 04 00 01 00 02 20 0B
+parse 1 regs 263 570 used 9
+== channels
+connect without library -> 0
+connect -> 1
+-> ch1 HIGH
+  frame 7E 7E 01 01 01 01 0A 0D
+  sent ch1 code 1
+  frame 7E 7E 02 01 05 00 02 F1 03 00 0A 0D
+  sent ch1 code 1
+-> ch2 LOW, ch3 sweep
+  frame 7E 7E 01 02 01 01 0A 0D
+  sent ch2 code 1
+  frame 7E 7E 02 02 05 00 03 5B 02 02 0A 0D
+  sent ch2 code 1
+  frame 7E 7E 02 03 05 01 03 98 03 02 0A 0D
+  sent ch3 code 1
+band ch1 UL -> 1
+band ch6 DL -> 0
+band ch7 UL -> 0
+band ch4 UL -> 0
+-> bands
+  frame 7E 7E 02 01 05 00 02 D5 02 00 0A 0D
+  sent ch1 code 1
+-> ch1 CW
+  frame 7E 7E 02 01 05 03 02 F1 03 00 0A 0D
+  sent ch1 code 1
+-> ch2 off, ch16 MEDIUM, ch3 level off
+  frame 7E 7E 01 02 01 00 0A 0D
+  sent ch2 code 1
+  frame 7E 7E 01 10 01 01 0A 0D
+  sent ch16 code 1
+  frame 7E 7E 02 10 05 00 16 F3 06 01 0A 0D
+  sent ch16 code 1
+  frame 7E 7E 01 03 01 00 0A 0D
+  sent ch3 code 1
+-> ch2 on
+  frame 7E 7E 01 02 01 01 0A 0D
+  sent ch2 code 1
+  ch1 out=1 level=3 mode=3 band=0 eff(mode=3 band=0 level=3 out=1) freq=753 bw=100 last=[Mode -> CW (Continuous Wave)]
+  ch2 out=1 level=1 mode=0 band=0 eff(mode=0 band=0 level=1 out=1) freq=859 bw=50 last=[Output ON]
+  ch3 out=0 level=0 mode=1 band=0 eff(mode=1 band=0 level=0 out=0) freq=920 bw=100 last=[Output OFF]
+  ch4 out=0 level=0 mode=0 band=0 eff(mode=0 band=0 level=0 out=0) freq=1470 bw=100 last=[-]
+  ch5 out=0 level=0 mode=0 band=0 eff(mode=0 band=0 level=0 out=0) freq=1795 bw=150 last=[-]
+  ch6 out=0 level=0 mode=0 band=0 eff(mode=0 band=0 level=0 out=0) freq=2045 bw=250 last=[-]
+  ch7 out=0 level=0 mode=0 band=0 eff(mode=0 band=0 level=0 out=0) freq=2325 bw=50 last=[-]
+  ch8 out=0 level=0 mode=0 band=0 eff(mode=0 band=0 level=0 out=0) freq=2375 bw=50 last=[-]
+  ch9 out=0 level=0 mode=0 band=0 eff(mode=0 band=0 level=0 out=0) freq=2450 bw=100 last=[-]
+  ch10 out=0 level=0 mode=0 band=0 eff(mode=0 band=0 level=0 out=0) freq=3375 bw=150 last=[-]
+  ch11 out=0 level=0 mode=0 band=0 eff(mode=0 band=0 level=0 out=0) freq=3550 bw=200 last=[-]
+  ch12 out=0 level=0 mode=0 band=0 eff(mode=0 band=0 level=0 out=0) freq=3725 bw=150 last=[-]
+  ch13 out=0 level=0 mode=0 band=0 eff(mode=0 band=0 level=0 out=0) freq=5250 bw=200 last=[-]
+  ch14 out=0 level=0 mode=0 band=0 eff(mode=0 band=0 level=0 out=0) freq=5450 bw=200 last=[-]
+  ch15 out=0 level=0 mode=0 band=0 eff(mode=0 band=0 level=0 out=0) freq=5650 bw=200 last=[-]
+  ch16 out=1 level=2 mode=0 band=0 eff(mode=0 band=0 level=2 out=1) freq=5875 bw=250 last=[Level -> 2]
+wire (120 bytes): 7E 7E 01 01 01 01 0A 0D 7E 7E 02 01 05 00 02 F1 03 00 0A 0D 7E 7E 01 02 01 01 0A 0D 7E 7E 02 02 05 00 03 5B 02 02 0A 0D 7E 7E 02 03 05 01 03 98 03 02 0A 0D 7E 7E 02 01 05 00 02 D5 02 00 0A 0D 7E 7E 02 01 05 03 02 F1 03 00 0A 0D 7E 7E 01 02 01 00 0A 0D 7E 7E 01 10 01 01 0A 0D 7E 7E 02 10 05 00 16 F3 06 01 0A 0D 7E 7E 01 03 01 00 0A 0D 7E 7E 01 02 01 01 0A 0D
+connected after disconnect -> 0
+== sensor shared memory
+reader before writer -> 0
+writer -> 1
+reader -> 1
+fresh before publish -> 0
+fresh after publish -> 1
+  unit1 addr=10 online=1 reading=1 t=20.50 rh=40.25
+  unit2 addr=11 online=1 reading=1 t=21.50 rh=41.25
+  unit3 addr=12 online=0 reading=0 t=22.50 rh=42.25
+  unit4 addr=13 online=1 reading=1 t=23.50 rh=43.25
+== sensor log
+--- after first start
+Timestamp,Bay1_C,Bay2_C,Bay3_C,Bay4_C,Bay1_RH,Bay2_RH,Bay3_RH,Bay4_RH
+--- after 2 x 600 ticks
+Timestamp,Bay1_C,Bay2_C,Bay3_C,Bay4_C,Bay1_RH,Bay2_RH,Bay3_RH,Bay4_RH
+<time>,23.4,,,31.0,55.6,,,47.9
+<time>,23.4,,,31.0,55.6,,,47.9
+week start saved, within 60 s of now: 1
+--- after a week
+Timestamp,Bay1_C,Bay2_C,Bay3_C,Bay4_C,Bay1_RH,Bay2_RH,Bay3_RH,Bay4_RH
+== done

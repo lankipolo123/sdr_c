@@ -2,7 +2,11 @@
 #include "serial_port.h"
 #include <string.h>
 
+#ifdef _WIN32
 #define TRANSIT_DLL_PATH "dll\\Transit.dll"
+#else
+#define TRANSIT_DLL_PATH "lib/libtransit.so" /* next to the app - see win32_shim.c LoadLibraryA */
+#endif
 #define TRANSIT_BUF_SIZE 256
 
 static bool dll_buf_says_connected(const char *buf) {

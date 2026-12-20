@@ -3,7 +3,7 @@
  * Ported from sdr_controller/serial_io/serial_manager.py.
  */
 #pragma once
-#include <windows.h>
+#include "platform.h"
 #include <stdint.h>
 #include <stdbool.h>
 

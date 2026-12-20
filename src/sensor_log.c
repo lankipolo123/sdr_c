@@ -16,7 +16,7 @@ static int g_sensor_log_tick_counter = 0;
 void get_sensor_log_path(char *path /* at least MAX_PATH + 16 bytes */) {
     char *slash;
     GetModuleFileNameA(NULL, path, MAX_PATH);
-    slash = strrchr(path, '\\');
+    slash = strrchr(path, PATH_SEP);
     if (slash) {
         slash[1] = '\0';
     } else {
@@ -28,7 +28,7 @@ void get_sensor_log_path(char *path /* at least MAX_PATH + 16 bytes */) {
 static void get_sensor_log_state_ini_path(char *path /* at least MAX_PATH + 24 bytes */) {
     char *slash;
     GetModuleFileNameA(NULL, path, MAX_PATH);
-    slash = strrchr(path, '\\');
+    slash = strrchr(path, PATH_SEP);
     if (slash) {
         slash[1] = '\0';
     } else {

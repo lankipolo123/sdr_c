@@ -51,7 +51,7 @@
  * See CLAUDE.md "What ECM's Transit.dll actually does" for the rest.
  */
 #pragma once
-#include <windows.h>
+#include "platform.h"
 #include <stdbool.h>
 
 typedef long (*TransitStatusFn)(char *buf, long buf_size);              /* AutoConnectSDR / CheckConnection / DisconnectSDR shape */

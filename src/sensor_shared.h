@@ -21,7 +21,7 @@
  * process's own session and would simply be invisible across that
  * boundary. Global\ is the session-spanning namespace. */
 #pragma once
-#include <windows.h>
+#include "platform.h"
 #include <stdbool.h>
 #include "sensor.h"
 
