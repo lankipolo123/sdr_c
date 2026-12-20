@@ -1,0 +1,26 @@
+send-before-connect [7E] -> -1 wrote -
+connect -> Connected
+case [X#B X#C X#1F] tokens [02 03 ??] send -3 wrote -
+case [X#B X#C X#3F] tokens [02 03 ??] send 4 wrote 02 03 03 98
+case [X#B X#A X#3F] tokens [02 01 ??] send -3 wrote -
+case [X#B X#B X#1F] tokens [02 02 ??] send -3 wrote -
+case [X#B X#A X#4F] tokens [02 01 ??] send -3 wrote -
+case [X#B X#A X#10F] tokens [02 01 ??] send -3 wrote -
+case [X#B X#B X#UL1] tokens [02 02 ??] send 14 wrote 02 02 7E 7E 02 01 05 00 02 D5 02 00 0A 0D
+case [X#B X#A X#UL2] tokens [02 01 ??] send 14 wrote 02 01 7E 7E 02 02 05 00 03 3D 01 00 0A 0D
+case [X#B X#A X#DL1] tokens [02 01 ??] send 14 wrote 02 01 7E 7E 02 01 05 00 03 0C 02 00 0A 0D
+case [X#B 1 X#2F] tokens [02 X#A ??] send 4 wrote 02 01 03 5B
+case [X#B 4 X#5F] tokens [02 ?? ??] send 4 wrote 02 04 07 03
+case [X#B 4 X#4F] tokens [02 ?? ??] send 4 wrote 02 04 05 BE
+case [X#B 5 X#4F] tokens [02 ?? ??] send 4 wrote 02 05 05 BE
+case [X#B 05 X#4F] tokens [02 ?? ??] send 4 wrote 02 05 05 BE
+case [X#B 0A X#4F] tokens [02 ?? ??] send 4 wrote 02 0A 05 BE
+case [X#B 0F X#4F] tokens [02 ?? ??] send 4 wrote 02 0F 05 BE
+case [X#B X#0 X#4F] tokens [02 00 ??] send 4 wrote 02 00 05 BE
+case [X#B X#A X#B X#2F] tokens [02 01 02 ??] send -3 wrote -
+case [X#B X#A 7E X#B X#B X#1F] tokens [02 01 ?? 02 02 ??] send 7 wrote 02 01 7E 02 02 02 EE
+check (rack there) -> Connected
+check (rack gone) -> DisConnected
+send-after-drop [7E] -> -1 wrote -
+password(empty) -> 0
+password(wrong) -> 0

@@ -1,0 +1,54 @@
+send-before-connect [7E] -> -1 wrote -
+connect -> Connected
+case [X#UL1] tokens [??] send 12 wrote 7E 7E 02 01 05 00 02 D5 02 00 0A 0D
+case [X#DL1] tokens [??] send 12 wrote 7E 7E 02 01 05 00 03 0C 02 00 0A 0D
+case [X#UL1M2] tokens [??] send 12 wrote 7E 7E 02 01 05 01 02 D5 02 00 0A 0D
+case [X#DL1M2] tokens [??] send 12 wrote 7E 7E 02 01 05 01 03 0C 02 00 0A 0D
+case [X#UL1M3] tokens [??] send 12 wrote 7E 7E 02 01 05 02 02 D5 02 00 0A 0D
+case [X#DL1M3] tokens [??] send 12 wrote 7E 7E 02 01 05 02 03 0C 02 00 0A 0D
+case [X#UL2] tokens [??] send 12 wrote 7E 7E 02 02 05 00 03 3D 01 00 0A 0D
+case [X#DL2] tokens [??] send 12 wrote 7E 7E 02 02 05 00 03 6A 01 00 0A 0D
+case [X#UL2M2] tokens [??] send 12 wrote 7E 7E 02 02 05 01 03 3D 01 00 0A 0D
+case [X#DL2M2] tokens [??] send 12 wrote 7E 7E 02 02 05 01 03 6A 01 00 0A 0D
+case [X#UL2M3] tokens [??] send 12 wrote 7E 7E 02 02 05 02 03 3D 01 00 0A 0D
+case [X#DL2M3] tokens [??] send 12 wrote 7E 7E 02 02 05 02 03 6A 01 00 0A 0D
+case [X#UL3] tokens [??] send 12 wrote 7E 7E 02 03 05 00 03 79 02 00 0A 0D
+case [X#DL3] tokens [??] send 12 wrote 7E 7E 02 03 05 00 03 AE 02 00 0A 0D
+case [X#UL3M2] tokens [??] send 12 wrote 7E 7E 02 03 05 01 03 79 02 00 0A 0D
+case [X#DL3M2] tokens [??] send 12 wrote 7E 7E 02 03 05 01 03 AE 02 00 0A 0D
+case [X#UL3M3] tokens [??] send 12 wrote 7E 7E 02 03 05 02 03 79 02 00 0A 0D
+case [X#DL3M3] tokens [??] send 12 wrote 7E 7E 02 03 05 02 03 AE 02 00 0A 0D
+case [X#UL5] tokens [??] send 12 wrote 7E 7E 02 05 05 00 06 D3 03 00 0A 0D
+case [X#DL5] tokens [??] send 12 wrote 7E 7E 02 05 05 00 07 32 03 00 0A 0D
+case [X#UL5M2] tokens [??] send 12 wrote 7E 7E 02 05 05 01 06 D3 03 00 0A 0D
+case [X#DL5M2] tokens [??] send 12 wrote 7E 7E 02 05 05 01 07 32 03 00 0A 0D
+case [X#UL5M3] tokens [??] send 12 wrote 7E 7E 02 05 05 02 06 D3 03 00 0A 0D
+case [X#DL5M3] tokens [??] send 12 wrote 7E 7E 02 05 05 02 07 32 03 00 0A 0D
+case [X#UL6] tokens [??] send 12 wrote 7E 7E 02 06 05 00 07 9E 03 00 0A 0D
+case [X#DL6] tokens [??] send 12 wrote 7E 7E 02 06 05 00 08 5C 03 00 0A 0D
+case [X#UL6M2] tokens [??] send 12 wrote 7E 7E 02 06 05 01 07 9E 03 00 0A 0D
+case [X#DL6M2] tokens [??] send 12 wrote 7E 7E 02 06 05 01 08 5C 03 00 0A 0D
+case [X#UL6M3] tokens [??] send 12 wrote 7E 7E 02 06 05 02 07 9E 03 00 0A 0D
+case [X#DL6M3] tokens [??] send 12 wrote 7E 7E 02 06 05 02 08 5C 03 00 0A 0D
+case [X#UL7] tokens [??] send 12 wrote 7E 7E 02 07 05 00 09 06 01 00 0A 0D
+case [X#DL7] tokens [??] send 12 wrote 7E 7E 02 07 05 00 09 15 01 00 0A 0D
+case [X#UL7M2] tokens [??] send 12 wrote 7E 7E 02 07 05 01 09 06 01 00 0A 0D
+case [X#DL7M2] tokens [??] send 12 wrote 7E 7E 02 07 05 01 09 15 01 00 0A 0D
+case [X#UL7M3] tokens [??] send 12 wrote 7E 7E 02 07 05 02 09 06 01 00 0A 0D
+case [X#DL7M3] tokens [??] send 12 wrote 7E 7E 02 07 05 02 09 15 01 00 0A 0D
+case [+7E] tokens [??] send 1 wrote 7E
+case [0X7E] tokens [??] send 1 wrote 7E
+case [0x] tokens [??] send -2 wrote -
+case [7E,] tokens [??] send -2 wrote -
+case [X#11F] tokens [??] send -2 wrote -
+case [X#0F] tokens [??] send -2 wrote -
+case [X#UL] tokens [??] send -2 wrote -
+case [X#D] tokens [??] send 1 wrote 04
+case [1 2 3] tokens [X#A X#B X#C] send 3 wrote 01 02 03
+case [x#c x#0 x#a] tokens [03 00 01] send 3 wrote 03 00 01
+case [0A 0D 0a 0d] tokens [?? ?? ?? ??] send 4 wrote 0A 0D 0A 0D
+check (rack there) -> Connected
+check (rack gone) -> DisConnected
+send-after-drop [7E] -> -1 wrote -
+password(empty) -> 0
+password(wrong) -> 0

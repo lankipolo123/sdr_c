@@ -1,0 +1,43 @@
+X#D
+X#E
+X#F
+X#G
+X#H
+X#I
+X#J
+X#K
+X#L
+X#M
+X#N
+X#O
+X#P
+X#Q
+X#W
+X#X
+X#Y
+X#Z
+X#1
+X#9
+X#10
+X#FF
+X#00
+X#0A
+X#B X#D X#1F
+X#B X#D X#4F
+X#B X#P X#1F
+X#B X#E X#5F
+x#d
+X#B X#X X#1F
+X#B X#0 X#1F
+X#B X#P X#10F
+X#B X#P X#FF
+02 X#A X#2F
+X#A X#A X#2F
+X#C X#A X#2F
+X#X X#A X#2F
+X#B X#B
+X#B X#X
+X#B X#B X#X X#1F
+X#B X#0 X#B X#A X#2F
+X#B X#O X#FF
+X#B X#O X#EF

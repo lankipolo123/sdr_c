@@ -251,6 +251,36 @@ functions + ValidateDllPassword + 4 temperature ones; no GetDllPassword):
   only when `StartBackgroundTempPolling` starts - this app never calls it.
 - No network, no file/registry access.
 
+### Linux Transit: `linux/libtransit/` (added 2026-12-20)
+
+The user needs sdr_c to run NATIVELY on Linux (not Wine), and the app must
+still send everything through Transit (no raw hex from the app). So
+`linux/libtransit/transit.c` builds `libtransit.so`: same exports and
+answers as ECM's Transit.dll (minus the 4 temperature exports the app never
+calls). Serial = termios, tries `/dev/ttyUSB*` then `/dev/ttyACM*`, or the
+`TRANSIT_PORTS` list. `make check` there runs every test.
+
+Exact SendCommandToSDR rules (all checked against the real DLL):
+- order: not connected/NULL -> -1; safety check -> -3; unknown word -> -2;
+  nothing to send -> 0; else bytes written (write fails -> -1).
+- words (case-insensitive, split on any whitespace): `X#0`,`X#A`..`X#P` =
+  00..10, `X#X` = D0, `X#1F`..`X#10F` = 2-byte MHz, 36 `X#UL1`..`X#DL7M3`
+  frames, else `strtoul(w,16)` that parses fully and is < 0x100 (`0x7E`,
+  `+7E` ok; `7E,`, `100`, `-1` not).
+- safety (-3): the FIRST `X#B` followed by `X#A`..`X#P` picks unit 1..16;
+  the LAST `X#nF` word picks a frequency unit; different -> -3. Hex
+  addresses (`X#B 01`) and named frames are never checked. Runs before
+  the unknown-word check (`ZZ X#B X#A X#2F` -> -3).
+- Ground truth lives in `tests/transit_compat/expected/` (recorded with
+  `probe.c` under Wine, the DLL's kernel32 serial imports hooked to a fake
+  rack - Wine COM ports don't pass bytes through a pty pair).
+  `tests/transit_compat/run_compat.sh` diffs libtransit.so against it.
+- Password: only a SHA-256 is built in (`make PASSWORD_SHA256=...`); no
+  hash = every password refused. ECM's own hidden password/hash is NOT
+  copied (user's decision) - the user picks the Linux password.
+- Linux port writes `tcdrain` and purge clears input only, because the app
+  sends one byte per call and a TX flush could drop queued bytes.
+
 ### Known, not fixed (needs the user's call)
 
 - At ~1920px wide the Summary's Highest Temp Today block (560px, clamped
