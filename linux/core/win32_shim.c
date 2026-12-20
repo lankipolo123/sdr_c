@@ -1,5 +1,4 @@
 /* Linux implementations of the Win32 names in win32_shim.h - see there. */
-#define _GNU_SOURCE /* on top of the Makefile's _DEFAULT_SOURCE */
 #include "win32_shim.h"
 
 #include <ctype.h>

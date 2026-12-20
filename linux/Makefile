@@ -5,6 +5,7 @@
 #   make            the app (build/ECMController), libtransit.so, sensor service
 #   make check      Linux tests (needs gcc, socat, python3)
 #   make gui-check  click-through test of the app (also Xvfb, xdotool, ImageMagick)
+#   make package    the Linux download (build/ECMController-linux-x86_64.tar.gz)
 #   needs libgtk-3-dev to build
 
 CC ?= gcc
@@ -41,8 +42,9 @@ $(B)/ECMController: $(APP_SRC) app/app.h $(B)/libecmcore.a
 $(B)/sounds: ../src/sounds/normal.wav ../src/sounds/high.wav ../src/sounds/error.wav
 	mkdir -p $@ && cp $^ $@/ && touch $@
 
+PASSWORD_SHA256 ?=
 $(B)/lib/libtransit.so: libtransit/transit.c | $(B)
-	$(MAKE) -C libtransit libtransit.so
+	$(MAKE) -C libtransit -B libtransit.so PASSWORD_SHA256=$(PASSWORD_SHA256)
 	mkdir -p $(B)/lib && cp libtransit/libtransit.so $@
 
 $(B):
@@ -56,8 +58,21 @@ check: all
 gui-check: all
 	./app/tests/gui_test.sh
 
+# the Linux download: build/ECMController-linux-x86_64.tar.gz
+PKG = $(B)/pkg/ECMController
+package: all
+	rm -rf $(B)/pkg && mkdir -p $(PKG)/lib $(PKG)/sounds
+	cp $(B)/ECMController $(B)/ecm-sensor-service $(PKG)/
+	cp $(B)/lib/libtransit.so $(PKG)/lib/
+	cp $(B)/sounds/*.wav $(PKG)/sounds/
+	cp package/install.sh package/uninstall.sh package/README.txt $(PKG)/
+	python3 package/make_icon.py $(PKG)/icon.png 256
+	strip --strip-unneeded $(PKG)/ECMController $(PKG)/ecm-sensor-service
+	tar -C $(B)/pkg -czf $(B)/ECMController-linux-x86_64.tar.gz ECMController
+	@echo "built $(B)/ECMController-linux-x86_64.tar.gz"
+
 clean:
 	rm -rf $(B)
 	$(MAKE) -C libtransit clean
 
-.PHONY: all check gui-check clean
+.PHONY: all check gui-check package clean

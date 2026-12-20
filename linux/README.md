@@ -12,6 +12,13 @@ behaviour, same settings file as the Windows build.
     make gui-check  clicks through the app on a virtual screen
 
 Run it: `build/ECMController` (keep `lib/` and `sounds/` next to it).
+
+The download: `make package` -> `build/ECMController-linux-x86_64.tar.gz`
+(unpack, `./install.sh`; per-user install in ~/.local/share/ECMController,
+app-menu entry, offers the dialout group). Runs on glibc 2.34+ (Ubuntu
+22.04+, Debian 12+, Fedora 35+, RHEL 9+). Built without a password the
+PRN Mode 2/3 and CW modes stay locked - set one with
+`make package PASSWORD_SHA256=...` (see libtransit/README.md).
 Sounds play with `paplay` or `aplay` if installed.
 
 The screens (`app/`) are a port of src/main.c: same layout numbers,

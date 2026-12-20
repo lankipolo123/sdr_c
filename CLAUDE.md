@@ -329,6 +329,10 @@ event box; only combos + the log (GtkTreeView) are real widgets.
 
 ### Known, not fixed (needs the user's call)
 
+- **LATER (user, 2026-12-20: "focus on linux, list it later"):** Windows
+  "Turn Off and Close" sends no OFF commands (see the Linux app section) -
+  fix + new installer when the user asks.
+
 - At ~1920px wide the Summary's Highest Temp Today block (560px, clamped
   off the Mode icon) overlaps the AVG TEMP block's right side and cuts its
   number (also in the build before these changes). The AVG TEMP status word
