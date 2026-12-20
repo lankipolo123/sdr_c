@@ -7,7 +7,9 @@
  *    program has open fails with ERROR_ACCESS_DENIED, which is what
  *    sensor_connect() retries on.
  *  - serial_read never blocks (returns what's already there, maybe 0).
- *  - DTR on, RTS off, 1 stop bit, no flow control - as on Windows. */
+ *  - DTR on, RTS off, 1 stop bit, no flow control - as on Windows.
+ *  - port list: ttyUSB*, ttyACM*, real ttyS*, plus anything in
+ *    $ECM_EXTRA_PORTS (':'-separated) listed first. */
 #include "serial_port.h"
 
 #include <fcntl.h>
@@ -234,6 +236,17 @@ static int add_glob(const char *pattern, bool check_real, char names[][16], int 
 
 int serial_list_ports(char names[][16], int max_ports) {
     int count = 0;
+    const char *extra = getenv("ECM_EXTRA_PORTS"); /* e.g. "/dev/ttyAMA0:/dev/rfcomm0" - odd devices, tests */
+    if (extra != NULL) {
+        char copy[256], *save = NULL, *p;
+        snprintf(copy, sizeof(copy), "%s", extra);
+        for (p = strtok_r(copy, ":,", &save); p != NULL; p = strtok_r(NULL, ":,", &save)) {
+            if (strlen(p) < 16) {
+                if (count < max_ports) snprintf(names[count], 16, "%s", p);
+                count++;
+            }
+        }
+    }
     count = add_glob("/dev/ttyUSB*", false, names, max_ports, count);
     count = add_glob("/dev/ttyACM*", false, names, max_ports, count);
     count = add_glob("/dev/ttyS*", true, names, max_ports, count);

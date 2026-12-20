@@ -1,13 +1,26 @@
 # ECM Controller on Linux (native, no Wine)
 
-Status: Transit library + all non-screen code run on Linux. The screens
-(GTK) are the next step.
+Status: the whole app runs natively on Linux - same screens, same
+behaviour, same settings file as the Windows build.
 
-    make          build/lib/libtransit.so   Transit for Linux (see libtransit/)
-                  build/libecmcore.a        channels, connection, protocol, Modbus,
-                                            sensors, sensor log, shared memory
+    sudo apt install build-essential libgtk-3-dev     (build needs)
+    make          build/ECMController       the app (GTK 3)
+                  build/lib/libtransit.so   Transit for Linux (see libtransit/)
+                  build/sounds/             alert sounds
                   build/ecm-sensor-service  the background sensor logger
-    make check    every Linux test (needs gcc, socat, python3)
+    make check    Linux tests (needs gcc, socat, python3)
+    make gui-check  clicks through the app on a virtual screen
+
+Run it: `build/ECMController` (keep `lib/` and `sounds/` next to it).
+Sounds play with `paplay` or `aplay` if installed.
+
+The screens (`app/`) are a port of src/main.c: same layout numbers,
+colours, buttons and log lines; hand-drawn with cairo where Windows used
+owner-draw, real GTK widgets only for drop-downs and the log. Differences:
+the window scrolls when the screen is smaller than the app (Windows cuts
+it off), the Highest Temp block no longer overlaps AVG TEMP at ~1920 px,
+and "Turn Off and Close" waits until every OFF command has actually gone
+out before exiting.
 
 How it's built: the code in `../src` is shared with Windows. On Linux it
 compiles through `src/platform.h` -> `core/win32_shim.h`, which supplies
@@ -19,7 +32,8 @@ three pieces have their own Linux file: the serial port
 (byte-identical exe).
 
 Linux specifics:
-- Serial ports are `/dev/ttyUSB0`-style names. The user must be in the
+- Serial ports are `/dev/ttyUSB0`-style names (odd devices can be added
+  to the lists with `ECM_EXTRA_PORTS=/dev/ttyAMA0:...`). The user must be in the
   `dialout` group.
 - Settings, the sensor CSV log and its state sit next to the program, or
   in `$ECM_DATA_DIR` if set (use that when the program folder isn't

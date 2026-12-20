@@ -308,6 +308,25 @@ tests. Shared src files include `platform.h` (Windows: just
   output (run under Wine) for `core_check.c`; the Linux build must print
   the same (lines starting `platform:` excluded).
 
+### Linux app (GTK 3): `linux/app/` (added 2026-12-20)
+
+`build/ECMController`: app_main.c (window, relayout() = main.c's
+relayout_for_size(), mouse hit-testing, CSS, tick), app_draw.c (every
+owner-draw/WM_PAINT translated to cairo), app_logic.c (main.c's handlers,
+same log lines and INI keys). Controls are a table `g_ctl[]` (rect, text,
+enabled, visible) drawn by page_draw() on the GtkFixed and clicked via an
+event box; only combos + the log (GtkTreeView) are real widgets.
+`make gui-check` = Xvfb + xdotool click test checking rack bytes.
+- Sandbox "Sans" is Inter, whose contextual alternates turn "->" into an
+  arrow: every Pango layout and the log cell renderer set "liga 0, calt 0".
+- No window manager under Xvfb: resize with `xdotool windowsize`, close
+  with linux/app/tests/xclose.c (WM_DELETE_WINDOW; needs DISPLAY).
+- Frames only go out from channels_poll() on the 100 ms tick. Linux close
+  drains the queue before exiting. **The Windows build doesn't: its
+  "Turn Off and Close" queues the 16 OFFs and destroys the window, so 0 are
+  sent (verified under Wine with fake_transit, 2026-12-20) - channels stay
+  ON. Not fixed on Windows yet (user's call).**
+
 ### Known, not fixed (needs the user's call)
 
 - At ~1920px wide the Summary's Highest Temp Today block (560px, clamped
