@@ -4278,6 +4278,18 @@ static void on_app_close_shutdown(void) {
         channel_turn_output_off(i);
     }
     log_add_status_change("App closing: last state saved, every channel commanded OFF");
+    /* The OFFs above are only queued - frames go out from channels_poll()
+     * on the poll timer, which never fires again once WM_CLOSE calls
+     * DestroyWindow. Poll here until every unit is idle (all OFFs really
+     * sent), at most ~10 s, same as the Linux app's close. */
+    for (i = 0; i < 400; i++) {
+        int u;
+        bool busy = false;
+        channels_poll();
+        for (u = 0; u < MAX_CHANNELS; u++) busy = busy || channels_get(u)->busy;
+        if (!busy && i > 2) break;
+        Sleep(25);
+    }
 }
 
 /* WM_CLOSE's "Keep Running and Close" choice - the other real option

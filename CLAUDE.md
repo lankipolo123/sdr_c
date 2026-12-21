@@ -325,13 +325,15 @@ event box; only combos + the log (GtkTreeView) are real widgets.
   drains the queue before exiting. **The Windows build doesn't: its
   "Turn Off and Close" queues the 16 OFFs and destroys the window, so 0 are
   sent (verified under Wine with fake_transit, 2026-12-20) - channels stay
-  ON. Not fixed on Windows yet (user's call).**
+  ON.** Fixed 2026-12-21: `on_app_close_shutdown()` now polls
+  channels_poll() until every unit is idle (<=10 s), like Linux; verified
+  under Wine (all 16 OUTPUT OFF sent, app exits). No new installer built
+  yet (needs the real Transit.dll from the user).
 
 ### Known, not fixed (needs the user's call)
 
-- **LATER (user, 2026-12-20: "focus on linux, list it later"):** Windows
-  "Turn Off and Close" sends no OFF commands (see the Linux app section) -
-  fix + new installer when the user asks.
+- Windows "Turn Off and Close" OFF bug: fixed in code 2026-12-21 (see
+  the Linux app section); a new Windows installer still needs building.
 
 - At ~1920px wide the Summary's Highest Temp Today block (560px, clamped
   off the Mode icon) overlaps the AVG TEMP block's right side and cuts its
